@@ -1,5 +1,8 @@
 //! sing-box >= 1.14 schema validation, version floor checks, and deprecated (Tier 3) guardrails.
 
+use std::path::Path;
+use std::process::Command;
+
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -98,8 +101,646 @@ impl SingBoxSchemaValidator {
     }
 }
 
+/// Probes a local `sing-box` binary by running `<binary> version` and parsing its output.
+pub fn probe_sing_box_binary(binary_path: &Path) -> Result<ParsedSingBoxVersion, SchemaError> {
+    let output = Command::new(binary_path)
+        .arg("version")
+        .output()
+        .map_err(|e| {
+            SchemaError::Command(format!(
+                "failed to execute `{}` version: {e}",
+                binary_path.display()
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(SchemaError::Command(format!(
+            "`{}` version exited with {}: {}",
+            binary_path.display(),
+            output.status,
+            stderr.trim()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_sing_box_version(&stdout)
+}
+
+/// Runs `<binary> schema` and compiles the emitted Draft 2020-12 JSON Schema validator.
+pub fn load_schema_from_binary(binary_path: &Path) -> Result<SingBoxSchemaValidator, SchemaError> {
+    let output = Command::new(binary_path)
+        .arg("schema")
+        .output()
+        .map_err(|e| {
+            SchemaError::Command(format!(
+                "failed to execute `{}` schema: {e}",
+                binary_path.display()
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(SchemaError::Command(format!(
+            "`{}` schema exited with {}: {}",
+            binary_path.display(),
+            output.status,
+            stderr.trim()
+        )));
+    }
+    let schema: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| SchemaError::InvalidSchema(format!("failed to parse schema JSON: {e}")))?;
+    SingBoxSchemaValidator::from_schema_value(&schema)
+}
+
 /// Rejects Tier 3 pre-1.14 deprecated sing-box fields/types (ADR-0001).
-/// Implemented in Wave 1.
-pub fn check_tier3_deprecated(_config: &Value) -> Vec<SchemaIssue> {
-    Vec::new()
+pub fn check_tier3_deprecated(config: &Value) -> Vec<SchemaIssue> {
+    let mut issues = Vec::new();
+    let Some(root) = config.as_object() else {
+        return issues;
+    };
+
+    // 1. route.* deprecated fields
+    if let Some(route) = root.get("route").and_then(Value::as_object) {
+        if has_non_null(route, "geoip") {
+            push_deprecated(
+                &mut issues,
+                "/route/geoip",
+                "route.geoip is deprecated in sing-box >= 1.14; use route.rule_set instead",
+            );
+        }
+        if has_non_null(route, "geosite") {
+            push_deprecated(
+                &mut issues,
+                "/route/geosite",
+                "route.geosite is deprecated in sing-box >= 1.14; use route.rule_set instead",
+            );
+        }
+        if let Some(rules) = route.get("rules").and_then(Value::as_array) {
+            check_deprecated_rules(rules, "/route/rules", false, &mut issues);
+        }
+        if let Some(rule_sets) = route.get("rule_set").and_then(Value::as_array) {
+            for (idx, rs) in rule_sets.iter().enumerate() {
+                if let Some(rs_obj) = rs.as_object()
+                    && has_non_null(rs_obj, "download_detour")
+                {
+                    push_deprecated(
+                        &mut issues,
+                        format!("/route/rule_set/{idx}/download_detour"),
+                        "route.rule_set[].download_detour is deprecated in sing-box >= 1.14; use http_client instead",
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. dns.* deprecated fields
+    if let Some(dns) = root.get("dns").and_then(Value::as_object) {
+        if has_non_null(dns, "fakeip") {
+            push_deprecated(
+                &mut issues,
+                "/dns/fakeip",
+                "top-level dns.fakeip is deprecated in sing-box >= 1.14; use a fakeip DNS server with type \"fakeip\"",
+            );
+        }
+        if has_non_null(dns, "independent_cache") {
+            push_deprecated(
+                &mut issues,
+                "/dns/independent_cache",
+                "dns.independent_cache is deprecated in sing-box >= 1.14",
+            );
+        }
+        if let Some(servers) = dns.get("servers").and_then(Value::as_array) {
+            for (idx, srv) in servers.iter().enumerate() {
+                if let Some(srv_obj) = srv.as_object() {
+                    let has_type = srv_obj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.is_empty());
+                    if !has_type {
+                        push_deprecated(
+                            &mut issues,
+                            format!("/dns/servers/{idx}"),
+                            "legacy DNS server format without `type` is deprecated in sing-box >= 1.14",
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(rules) = dns.get("rules").and_then(Value::as_array) {
+            check_deprecated_rules(rules, "/dns/rules", true, &mut issues);
+        }
+    }
+
+    // 3. inbounds[*] deprecated fields & inline tls.acme
+    if let Some(inbounds) = root.get("inbounds").and_then(Value::as_array) {
+        const LEGACY_INBOUND_FIELDS: [&str; 5] = [
+            "sniff",
+            "sniff_override_destination",
+            "sniff_timeout",
+            "domain_strategy",
+            "udp_disable_domain_unmapping",
+        ];
+        const LEGACY_TUN_INBOUND_FIELDS: [&str; 6] = [
+            "inet4_address",
+            "inet6_address",
+            "inet4_route_address",
+            "inet6_route_address",
+            "inet4_route_exclude_address",
+            "inet6_route_exclude_address",
+        ];
+        for (idx, inbound) in inbounds.iter().enumerate() {
+            let Some(obj) = inbound.as_object() else {
+                continue;
+            };
+            for field in LEGACY_INBOUND_FIELDS {
+                if has_non_null(obj, field) {
+                    push_deprecated(
+                        &mut issues,
+                        format!("/inbounds/{idx}/{field}"),
+                        format!(
+                            "inbounds[].{field} is deprecated in sing-box >= 1.14; use route rule actions instead"
+                        ),
+                    );
+                }
+            }
+            if obj.get("type").and_then(Value::as_str) == Some("tun") {
+                for field in LEGACY_TUN_INBOUND_FIELDS {
+                    if has_non_null(obj, field) {
+                        push_deprecated(
+                            &mut issues,
+                            format!("/inbounds/{idx}/{field}"),
+                            format!(
+                                "tun inbound field `{field}` is deprecated in sing-box >= 1.14; use unified address/route_address/route_exclude_address arrays instead"
+                            ),
+                        );
+                    }
+                }
+            }
+            if let Some(tls) = obj.get("tls").and_then(Value::as_object)
+                && tls.get("acme").is_some_and(Value::is_object)
+            {
+                push_deprecated(
+                    &mut issues,
+                    format!("/inbounds/{idx}/tls/acme"),
+                    "inline inbounds[].tls.acme is deprecated in sing-box >= 1.14; use certificate_providers instead",
+                );
+            }
+        }
+    }
+
+    // 4. outbounds[*] deprecated types
+    if let Some(outbounds) = root.get("outbounds").and_then(Value::as_array) {
+        for (idx, outbound) in outbounds.iter().enumerate() {
+            if let Some(ty) = outbound
+                .as_object()
+                .and_then(|o| o.get("type"))
+                .and_then(Value::as_str)
+                && matches!(ty, "block" | "dns" | "wireguard")
+            {
+                push_deprecated(
+                    &mut issues,
+                    format!("/outbounds/{idx}/type"),
+                    format!(
+                        "outbound type `{ty}` is deprecated in sing-box >= 1.14 (use route actions or endpoints instead)"
+                    ),
+                );
+            }
+        }
+    }
+
+    // 5. experimental.* deprecated fields
+    if let Some(experimental) = root.get("experimental").and_then(Value::as_object) {
+        if let Some(cache_file) = experimental.get("cache_file").and_then(Value::as_object) {
+            if has_non_null(cache_file, "store_rdrc") {
+                push_deprecated(
+                    &mut issues,
+                    "/experimental/cache_file/store_rdrc",
+                    "experimental.cache_file.store_rdrc is deprecated in sing-box >= 1.14",
+                );
+            }
+            if has_non_null(cache_file, "rdrc_timeout") {
+                push_deprecated(
+                    &mut issues,
+                    "/experimental/cache_file/rdrc_timeout",
+                    "experimental.cache_file.rdrc_timeout is deprecated in sing-box >= 1.14",
+                );
+            }
+        }
+        if let Some(clash_api) = experimental.get("clash_api").and_then(Value::as_object)
+            && has_non_null(clash_api, "external_ui_download_detour")
+        {
+            push_deprecated(
+                &mut issues,
+                "/experimental/clash_api/external_ui_download_detour",
+                "experimental.clash_api.external_ui_download_detour is deprecated in sing-box >= 1.14; use http_client instead",
+            );
+        }
+    }
+
+    // 6. services[*] deprecated types & inline tls.acme
+    if let Some(services) = root.get("services").and_then(Value::as_array) {
+        for (idx, service) in services.iter().enumerate() {
+            let Some(obj) = service.as_object() else {
+                continue;
+            };
+            if let Some(ty) = obj.get("type").and_then(Value::as_str)
+                && matches!(ty, "ccm" | "ocm")
+            {
+                push_deprecated(
+                    &mut issues,
+                    format!("/services/{idx}/type"),
+                    format!("service type `{ty}` is deprecated in sing-box >= 1.14"),
+                );
+            }
+            if let Some(tls) = obj.get("tls").and_then(Value::as_object)
+                && tls.get("acme").is_some_and(Value::is_object)
+            {
+                push_deprecated(
+                    &mut issues,
+                    format!("/services/{idx}/tls/acme"),
+                    "inline services[].tls.acme is deprecated in sing-box >= 1.14; use certificate_providers instead",
+                );
+            }
+        }
+    }
+
+    issues
+}
+
+fn has_non_null(map: &serde_json::Map<String, Value>, key: &str) -> bool {
+    map.get(key).is_some_and(|v| !v.is_null())
+}
+
+fn push_deprecated(issues: &mut Vec<SchemaIssue>, pointer: impl Into<String>, message: impl Into<String>) {
+    issues.push(SchemaIssue {
+        pointer: pointer.into(),
+        message: message.into(),
+        deprecated: true,
+    });
+}
+
+fn check_deprecated_rules(
+    rules: &[Value],
+    base_pointer: &str,
+    is_dns: bool,
+    issues: &mut Vec<SchemaIssue>,
+) {
+    const LEGACY_RULE_FIELDS: [&str; 3] = ["geoip", "geosite", "source_geoip"];
+
+    for (idx, rule) in rules.iter().enumerate() {
+        let Some(obj) = rule.as_object() else {
+            continue;
+        };
+        let rule_ptr = format!("{base_pointer}/{idx}");
+        for field in LEGACY_RULE_FIELDS {
+            if has_non_null(obj, field) {
+                push_deprecated(
+                    issues,
+                    format!("{rule_ptr}/{field}"),
+                    format!(
+                        "rule field `{field}` is deprecated in sing-box >= 1.14; use `rule_set` instead"
+                    ),
+                );
+            }
+        }
+        if is_dns && has_non_null(obj, "outbound") {
+            push_deprecated(
+                issues,
+                format!("{rule_ptr}/outbound"),
+                "dns rule field `outbound` is deprecated in sing-box >= 1.14",
+            );
+        }
+        if let Some(nested) = obj.get("rules").and_then(Value::as_array) {
+            check_deprecated_rules(nested, &format!("{rule_ptr}/rules"), is_dns, issues);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_supported_and_unsupported_versions() {
+        let v15 = parse_sing_box_version(
+            "sing-box version 1.15.0-alpha.9\n\nEnvironment: go1.26.8 linux/amd64\nTags: with_gvisor,with_quic\n",
+        )
+        .unwrap();
+        assert!(v15.supported);
+        assert_eq!(v15.raw, "1.15.0-alpha.9");
+        assert_eq!(v15.tags, vec!["with_gvisor", "with_quic"]);
+
+        let v14 = parse_sing_box_version("sing-box version 1.14.0\n").unwrap();
+        assert!(v14.supported);
+
+        let v14_alpha = parse_sing_box_version("sing-box version 1.14.0-alpha.1\n").unwrap();
+        assert!(!v14_alpha.supported);
+
+        let v13 = parse_sing_box_version("sing-box version 1.13.9\n").unwrap();
+        assert!(!v13.supported);
+    }
+
+    #[test]
+    fn tier3_clean_v114_config_passes() {
+        let cfg = json!({
+            "log": { "level": "info" },
+            "dns": {
+                "servers": [
+                    { "type": "local", "tag": "dns-local" },
+                    { "type": "https", "tag": "dns-remote", "server": "1.1.1.1" }
+                ],
+                "rules": [
+                    { "rule_set": ["geosite-cn"], "server": "dns-local" }
+                ],
+                "final": "dns-remote"
+            },
+            "inbounds": [
+                { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890 }
+            ],
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                { "type": "selector", "tag": "proxy", "outbounds": ["direct"] }
+            ],
+            "route": {
+                "rules": [
+                    { "action": "sniff" },
+                    { "protocol": "dns", "action": "hijack-dns" }
+                ],
+                "rule_set": [
+                    { "tag": "geosite-cn", "type": "remote", "format": "binary", "url": "https://example.com/cn.srs" }
+                ],
+                "final": "proxy"
+            },
+            "services": [
+                { "type": "api", "tag": "sbx-managed-api", "listen": "127.0.0.1", "listen_port": 0, "secret": "" }
+            ],
+            "experimental": {
+                "cache_file": { "enabled": true }
+            }
+        });
+        assert!(check_tier3_deprecated(&cfg).is_empty());
+    }
+
+    #[test]
+    fn tier3_rejects_route_geo_and_nested_logical_rules() {
+        let cfg = json!({
+            "route": {
+                "geoip": { "path": "geoip.db" },
+                "geosite": { "path": "geosite.db" },
+                "rules": [
+                    { "geoip": ["cn"], "outbound": "direct" },
+                    { "geosite": ["google"], "outbound": "proxy" },
+                    { "source_geoip": ["private"], "outbound": "direct" },
+                    {
+                        "type": "logical",
+                        "mode": "and",
+                        "rules": [
+                            { "domain_suffix": [".com"] },
+                            {
+                                "type": "logical",
+                                "mode": "or",
+                                "rules": [
+                                    { "geosite": ["cn"] },
+                                    { "geoip": ["cn"] },
+                                    { "source_geoip": ["cn"] }
+                                ]
+                            }
+                        ],
+                        "outbound": "direct"
+                    }
+                ],
+                "rule_set": [
+                    { "tag": "rs1", "type": "remote", "url": "https://example.com/a.srs", "download_detour": "proxy" }
+                ]
+            }
+        });
+        let issues = check_tier3_deprecated(&cfg);
+        let pointers: Vec<&str> = issues.iter().map(|i| i.pointer.as_str()).collect();
+        assert!(issues.iter().all(|i| i.deprecated));
+        assert!(pointers.contains(&"/route/geoip"));
+        assert!(pointers.contains(&"/route/geosite"));
+        assert!(pointers.contains(&"/route/rules/0/geoip"));
+        assert!(pointers.contains(&"/route/rules/1/geosite"));
+        assert!(pointers.contains(&"/route/rules/2/source_geoip"));
+        assert!(pointers.contains(&"/route/rules/3/rules/1/rules/0/geosite"));
+        assert!(pointers.contains(&"/route/rules/3/rules/1/rules/1/geoip"));
+        assert!(pointers.contains(&"/route/rules/3/rules/1/rules/2/source_geoip"));
+        assert!(pointers.contains(&"/route/rule_set/0/download_detour"));
+    }
+
+    #[test]
+    fn tier3_rejects_dns_legacy_fields() {
+        let cfg = json!({
+            "dns": {
+                "servers": [
+                    { "tag": "legacy", "address": "https://1.1.1.1/dns-query" },
+                    { "type": "local", "tag": "ok" }
+                ],
+                "fakeip": { "enabled": true, "inet4_range": "198.18.0.0/15" },
+                "independent_cache": true
+            }
+        });
+        let issues = check_tier3_deprecated(&cfg);
+        let pointers: Vec<&str> = issues.iter().map(|i| i.pointer.as_str()).collect();
+        assert!(pointers.contains(&"/dns/servers/0"));
+        assert!(!pointers.contains(&"/dns/servers/1"));
+        assert!(pointers.contains(&"/dns/fakeip"));
+        assert!(pointers.contains(&"/dns/independent_cache"));
+    }
+
+    #[test]
+    fn tier3_rejects_legacy_inbounds_outbounds_cache_and_services() {
+        let cfg = json!({
+            "inbounds": [
+                {
+                    "type": "mixed",
+                    "tag": "in-0",
+                    "sniff": true,
+                    "sniff_override_destination": true,
+                    "sniff_timeout": "300ms",
+                    "domain_strategy": "prefer_ipv4",
+                    "udp_disable_domain_unmapping": true,
+                    "tls": {
+                        "enabled": true,
+                        "acme": { "domain": ["example.com"] }
+                    }
+                }
+            ],
+            "outbounds": [
+                { "type": "block", "tag": "b" },
+                { "type": "dns", "tag": "d" },
+                { "type": "wireguard", "tag": "w" },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "experimental": {
+                "cache_file": {
+                    "enabled": true,
+                    "store_rdrc": true,
+                    "rdrc_timeout": "7d"
+                }
+            },
+            "services": [
+                { "type": "ccm", "tag": "ccm-svc" },
+                { "type": "ocm", "tag": "ocm-svc" },
+                { "type": "api", "tag": "api-svc" }
+            ]
+        });
+        let issues = check_tier3_deprecated(&cfg);
+        let pointers: Vec<&str> = issues.iter().map(|i| i.pointer.as_str()).collect();
+        for expected in [
+            "/inbounds/0/sniff",
+            "/inbounds/0/sniff_override_destination",
+            "/inbounds/0/sniff_timeout",
+            "/inbounds/0/domain_strategy",
+            "/inbounds/0/udp_disable_domain_unmapping",
+            "/inbounds/0/tls/acme",
+            "/outbounds/0/type",
+            "/outbounds/1/type",
+            "/outbounds/2/type",
+            "/experimental/cache_file/store_rdrc",
+            "/experimental/cache_file/rdrc_timeout",
+            "/services/0/type",
+            "/services/1/type",
+        ] {
+            assert!(
+                pointers.contains(&expected),
+                "expected deprecated pointer `{expected}` in {pointers:?}"
+            );
+        }
+        assert_eq!(issues.len(), 13);
+    }
+
+    #[test]
+    fn tier3_rejects_dns_outbound_service_acme_clash_ui_detour_and_legacy_tun_fields() {
+        let cfg = json!({
+            "dns": {
+                "rules": [
+                    { "outbound": "any", "server": "dns-local" },
+                    {
+                        "type": "logical",
+                        "mode": "and",
+                        "rules": [
+                            { "domain": ["example.com"] },
+                            {
+                                "type": "logical",
+                                "mode": "or",
+                                "rules": [
+                                    { "outbound": ["direct"] }
+                                ]
+                            }
+                        ],
+                        "server": "dns-local"
+                    }
+                ]
+            },
+            "route": {
+                "rules": [
+                    { "domain": ["example.com"], "outbound": "direct" }
+                ]
+            },
+            "services": [
+                {
+                    "type": "api",
+                    "tag": "api-with-acme",
+                    "tls": {
+                        "enabled": true,
+                        "acme": { "domain": ["example.com"] }
+                    }
+                },
+                {
+                    "type": "api",
+                    "tag": "api-clean",
+                    "tls": { "enabled": false }
+                }
+            ],
+            "experimental": {
+                "clash_api": {
+                    "external_controller": "127.0.0.1:9090",
+                    "external_ui_download_detour": "proxy"
+                }
+            },
+            "inbounds": [
+                {
+                    "type": "tun",
+                    "tag": "tun-legacy",
+                    "inet4_address": "172.19.0.1/30",
+                    "inet6_address": "fdfe:dcba:9876::1/126",
+                    "inet4_route_address": ["0.0.0.0/1"],
+                    "inet6_route_address": ["::/1"],
+                    "inet4_route_exclude_address": ["192.168.0.0/16"],
+                    "inet6_route_exclude_address": ["fc00::/7"]
+                },
+                {
+                    "type": "tun",
+                    "tag": "tun-modern",
+                    "address": ["172.19.0.1/30"],
+                    "route_address": ["0.0.0.0/1"],
+                    "route_exclude_address": ["192.168.0.0/16"]
+                },
+                {
+                    "type": "mixed",
+                    "tag": "mixed-non-tun",
+                    "inet4_address": "127.0.0.1"
+                }
+            ]
+        });
+
+        let issues = check_tier3_deprecated(&cfg);
+        let pointers: Vec<&str> = issues.iter().map(|i| i.pointer.as_str()).collect();
+        assert!(issues.iter().all(|i| i.deprecated));
+        for expected in [
+            "/dns/rules/0/outbound",
+            "/dns/rules/1/rules/1/rules/0/outbound",
+            "/services/0/tls/acme",
+            "/experimental/clash_api/external_ui_download_detour",
+            "/inbounds/0/inet4_address",
+            "/inbounds/0/inet6_address",
+            "/inbounds/0/inet4_route_address",
+            "/inbounds/0/inet6_route_address",
+            "/inbounds/0/inet4_route_exclude_address",
+            "/inbounds/0/inet6_route_exclude_address",
+        ] {
+            assert!(
+                pointers.contains(&expected),
+                "expected deprecated pointer `{expected}` in {pointers:?}"
+            );
+        }
+        assert!(!pointers.contains(&"/route/rules/0/outbound"));
+        assert!(!pointers.contains(&"/inbounds/2/inet4_address"));
+        assert_eq!(issues.len(), 10);
+    }
+
+    #[test]
+    fn real_sing_box_probe_and_schema_validation() {
+        let bin = Path::new("/usr/bin/sing-box");
+        if !bin.exists() {
+            return;
+        }
+        let ver = probe_sing_box_binary(bin).expect("probe /usr/bin/sing-box");
+        assert!(ver.supported, "expected >= 1.14, got {:?}", ver);
+
+        let validator = load_schema_from_binary(bin).expect("load schema from /usr/bin/sing-box");
+        let valid_cfg = json!({
+            "outbounds": [
+                { "type": "direct", "tag": "direct" }
+            ],
+            "services": [
+                {
+                    "type": "api",
+                    "tag": "sbx-managed-api",
+                    "listen": "127.0.0.1",
+                    "listen_port": 0,
+                    "secret": ""
+                }
+            ]
+        });
+        let issues = validator.validate(&valid_cfg);
+        assert!(issues.is_empty(), "expected valid config, got {issues:?}");
+
+        let invalid_cfg = json!({
+            "outbounds": [
+                { "type": "not-a-real-outbound-type", "tag": "bad" }
+            ]
+        });
+        assert!(!validator.validate(&invalid_cfg).is_empty());
+    }
 }

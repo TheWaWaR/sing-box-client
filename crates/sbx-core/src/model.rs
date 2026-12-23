@@ -30,15 +30,23 @@ impl EntityId {
         if bytes.is_empty() || bytes.len() > 64 {
             return false;
         }
-        if !bytes[0].is_ascii_alphanumeric() {
+        if !bytes[0].is_ascii_alphanumeric() || bytes[bytes.len() - 1] == b'.' {
             return false;
         }
-        if s == "." || s == ".." || s.contains("..") {
+        if s.contains("..") {
             return false;
         }
-        bytes
+        if !bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+        if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".meta") {
+            return false;
+        }
+        let stem = s.split('.').next().unwrap_or(s);
+        !is_windows_reserved_device_name(stem)
     }
 
     pub fn as_str(&self) -> &str {
@@ -562,6 +570,104 @@ fn default_true() -> bool {
     true
 }
 
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let b = stem.as_bytes();
+    match b.len() {
+        3 => {
+            b.eq_ignore_ascii_case(b"CON")
+                || b.eq_ignore_ascii_case(b"PRN")
+                || b.eq_ignore_ascii_case(b"AUX")
+                || b.eq_ignore_ascii_case(b"NUL")
+        }
+        4 => {
+            (b[..3].eq_ignore_ascii_case(b"COM") || b[..3].eq_ignore_ascii_case(b"LPT"))
+                && matches!(b[3], b'1'..=b'9')
+        }
+        _ => false,
+    }
+}
+
 fn default_loopback() -> String {
     "127.0.0.1".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entity_id_accepts_valid_identifiers() {
+        let max_len = "a".repeat(64);
+        for valid in [
+            "local",
+            "sub_1",
+            "prod-v2.1",
+            "console",
+            "null",
+            "COM0",
+            "LPT0",
+            "COM10",
+            "LPT10",
+            "meta",
+            "foo.metadata",
+            "foo.meta.bak",
+            max_len.as_str(),
+        ] {
+            assert!(
+                EntityId::is_valid(valid),
+                "expected `{valid}` to be a valid EntityId"
+            );
+            assert!(EntityId::new(valid).is_ok());
+        }
+    }
+
+    #[test]
+    fn entity_id_rejects_trailing_dot_meta_suffix_and_windows_reserved_names() {
+        let too_long = "a".repeat(65);
+        let invalid_cases = [
+            "",
+            ".",
+            "..",
+            "a..b",
+            "-leading",
+            ".hidden",
+            "a/b",
+            too_long.as_str(),
+            // Trailing dot
+            "foo.",
+            "a.b.",
+            // .meta suffix (case-insensitive)
+            "foo.meta",
+            "foo.META",
+            "a.b.Meta",
+            "x.mEtA",
+            // Windows reserved DOS device names (bare & with extensions, case-insensitive)
+            "CON",
+            "con",
+            "Con.json",
+            "PRN",
+            "prn.txt",
+            "AUX",
+            "aux.1",
+            "NUL",
+            "nul.a.b",
+            "COM1",
+            "com1",
+            "Com5.yaml",
+            "COM9",
+            "LPT1",
+            "lpt1",
+            "Lpt9.json",
+        ];
+
+        for bad in invalid_cases {
+            assert!(
+                !EntityId::is_valid(bad),
+                "expected `{bad}` to be rejected as EntityId"
+            );
+            assert!(EntityId::new(bad).is_err());
+            let json_val = serde_json::Value::String(bad.to_owned());
+            assert!(serde_json::from_value::<EntityId>(json_val).is_err());
+        }
+    }
 }

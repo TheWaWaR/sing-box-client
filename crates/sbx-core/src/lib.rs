@@ -4,5 +4,7 @@
 pub mod compiler;
 pub mod model;
 
-pub use compiler::{CompileError, CompileInput, CompileOptions, compile_profile};
+pub use compiler::{
+    CompileError, CompileInput, CompileOptions, attribute_error, compile_profile,
+};
 pub use model::*;
