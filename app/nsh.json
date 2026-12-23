@@ -1,0 +1,14 @@
+{
+  "name": "sbx",
+  "id": "dev.thewawar.sbx",
+  "version": "0.1.0",
+  "build": 1,
+  "nsh": ">=0.11.0",
+  "singleInstance": true,
+  "schemes": ["sing-box"],
+  "dependencies": {
+    "sbx-native": {
+      "path": "ext/sbx-native"
+    }
+  }
+}

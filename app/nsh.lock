@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "sbx-native",
+      "version": "0.1.0",
+      "path": "ext/sbx-native",
+      "module": "sbx-native"
+    }
+  ]
+}

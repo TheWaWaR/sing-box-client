@@ -25,3 +25,7 @@ plans/*
 
 # Claude Code dev-server preview config, local only
 .claude/launch.json
+
+# Native Shell generated types, dev hosts, and build outputs
+.nsh/
+**/.nsh/

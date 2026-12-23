@@ -1,0 +1,228 @@
+import { computed, signal, Text, View } from "nsh";
+import {
+  ActionButton,
+  FieldInput,
+  isTerminal,
+  SectionCard,
+  StatusBadge,
+} from "../components/Primitives";
+import type { AppStore } from "../state";
+import { splitNamespacedTag, type LiveGroup } from "../types";
+
+function delayTone(delayMs: number): "ok" | "warn" | "error" | "muted" {
+  if (delayMs <= 0) return "muted";
+  if (delayMs < 200) return "ok";
+  if (delayMs < 500) return "warn";
+  return "error";
+}
+
+
+export function GroupsScreen(props: { store: AppStore }) {
+  const store = props.store;
+  const query = signal("");
+
+  const filteredGroups = computed<LiveGroup[]>(() => {
+    const q = query().trim().toLowerCase();
+    const all = store.groups();
+    if (!q) return all;
+
+    const result: LiveGroup[] = [];
+    for (const group of all) {
+      if (group.tag.toLowerCase().includes(q)) {
+        result.push(group);
+        continue;
+      }
+      const matchingItems = group.items.filter(
+        (item) =>
+          item.tag.toLowerCase().includes(q) || item.type.toLowerCase().includes(q),
+      );
+      if (matchingItems.length > 0) {
+        result.push({ ...group, items: matchingItems });
+      }
+    }
+    return result;
+  });
+
+  const daemonAvailable = computed(() => store.targetStatus()?.daemonAvailable ?? false);
+
+  return (
+    <View class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}>
+      <SectionCard
+        title="Outbound Groups"
+        subtitle={`${filteredGroups().length} of ${store.groups().length} groups`}
+      >
+        <FieldInput
+          label="Search Groups"
+          value={query()}
+          placeholder="Filter by group tag or outbound member tag..."
+          onChange={(v) => query.set(v)}
+          testId="groups-search"
+        />
+      </SectionCard>
+
+      <If
+        when={store.groups().length === 0}
+        else={
+          <If
+            when={filteredGroups().length === 0}
+            else={
+              <Each of={filteredGroups()} key={(g) => g.tag}>
+                {(group) => {
+                  const selectedParts = computed(() =>
+                    splitNamespacedTag(group().selected),
+                  );
+
+                  return (
+                    <SectionCard
+                      title={group().tag}
+                      subtitle={`${group().type} · ${group().items.length} members · selected: ${selectedParts().label || "—"}`}
+                      actions={
+                        <View class="flex-row flex-wrap items-center gap-1.5">
+                          <StatusBadge
+                            label={group().type}
+                            tone={group().selectable ? "accent" : "muted"}
+                          />
+                          <If when={selectedParts().source !== null}>
+                            <StatusBadge
+                              label={selectedParts().source ?? ""}
+                              tone="ok"
+                            />
+                          </If>
+                          <ActionButton
+                            label="URLTest"
+                            variant="secondary"
+                            onPress={() => {
+                              void store.urlTest(group().tag);
+                            }}
+                            testId={`group-urltest-${group().tag}`}
+                          />
+                        </View>
+                      }
+                    >
+                      <View class={isTerminal() ? "flex-col gap-1" : "flex-row flex-wrap gap-2"}>
+                        <Each of={group().items} key={(item) => item.tag}>
+                          {(item) => {
+                            const parts = computed(() => splitNamespacedTag(item().tag));
+                            const isSelected = computed(
+                              () => group().selected === item().tag,
+                            );
+
+                            return (
+                              <View
+                                class={
+                                  isTerminal()
+                                    ? `flex-row items-center justify-between gap-2 rounded border px-2 py-1 ${
+                                        isSelected()
+                                          ? "border-primary bg-primary/15"
+                                          : "border-border bg-muted/30"
+                                      }`
+                                    : `min-w-[200px] flex-1 flex-col gap-1.5 rounded-md border px-3 py-2 ${
+                                        isSelected()
+                                          ? "border-primary bg-primary/15"
+                                          : "border-border bg-muted/30"
+                                      }`
+                                }
+                                onPress={
+                                  group().selectable
+                                    ? () => {
+                                        void store.selectOutbound(
+                                          group().tag,
+                                          item().tag,
+                                        );
+                                      }
+                                    : undefined
+                                }
+                                testID={`group-item-${group().tag}-${item().tag}`}
+                              >
+                                <View class="flex-row flex-wrap items-center justify-between gap-1.5">
+                                  <View class="flex-row flex-wrap items-center gap-1.5">
+                                    <Text
+                                      class={
+                                        isSelected()
+                                          ? "text-sm font-semibold text-primary"
+                                          : "text-sm font-medium text-foreground"
+                                      }
+                                    >
+                                      {parts().label}
+                                    </Text>
+                                    <If when={parts().source !== null}>
+                                      <StatusBadge
+                                        label={parts().source ?? ""}
+                                        tone="accent"
+                                      />
+                                    </If>
+                                  </View>
+                                  <StatusBadge
+                                    label={
+                                      item().urlTestDelay > 0
+                                        ? `${item().urlTestDelay}ms`
+                                        : "—"
+                                    }
+                                    tone={delayTone(item().urlTestDelay)}
+                                  />
+                                </View>
+
+                                <View class="flex-row flex-wrap items-center justify-between gap-1.5">
+                                  <Text class="text-xs text-muted-foreground">
+                                    {item().type}
+                                  </Text>
+                                  <If when={isSelected()}>
+                                    <StatusBadge label="Selected" tone="ok" />
+                                  </If>
+                                </View>
+                              </View>
+                            );
+                          }}
+                        </Each>
+                      </View>
+                    </SectionCard>
+                  );
+                }}
+              </Each>
+            }
+          >
+            <SectionCard
+              title="No Matching Groups"
+              subtitle={`No outbound groups or members matched "${query().trim()}".`}
+            >
+              <ActionButton
+                label="Clear Search"
+                variant="ghost"
+                onPress={() => query.set("")}
+              />
+            </SectionCard>
+          </If>
+        }
+      >
+        <SectionCard
+          title="No Live Groups Available"
+          subtitle={
+            store.instanceState().status === "running"
+              ? "The running Instance did not expose any selector or urltest groups."
+              : "Start a Profile to inspect outbound groups, switch members, and run latency checks."
+          }
+        >
+          <View class="flex-row flex-wrap gap-2">
+            <If when={daemonAvailable() && store.profiles().length > 0}>
+              <ActionButton
+                label="Start Active Profile"
+                variant="primary"
+                disabled={store.busy()}
+                onPress={() => {
+                  void store.startActiveProfile();
+                }}
+                testId="groups-empty-start"
+              />
+            </If>
+            <ActionButton
+              label="Go to Dashboard"
+              variant="secondary"
+              onPress={() => store.screen.set("dashboard")}
+              testId="groups-empty-dashboard"
+            />
+          </View>
+        </SectionCard>
+      </If>
+    </View>
+  );
+}
