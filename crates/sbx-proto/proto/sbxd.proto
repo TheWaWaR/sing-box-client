@@ -1,0 +1,168 @@
+syntax = "proto3";
+
+package sbxd;
+
+import "google/protobuf/empty.proto";
+
+// Local privileged/unprivileged supervisor service for sbx clients (GUI & TUI).
+// Transport: Unix Domain Socket (Linux/macOS) or Named Pipe (Windows) with OS peer-credential verification.
+service DaemonService {
+  // Inspect daemon identity, privilege level, and active sing-box binary.
+  rpc GetDaemonInfo(google.protobuf.Empty) returns (DaemonInfo);
+
+  // Current instance runtime state.
+  rpc GetInstanceState(google.protobuf.Empty) returns (InstanceState);
+  rpc SubscribeInstanceState(google.protobuf.Empty) returns (stream InstanceState);
+
+  // Discover the managed loopback sing-box StartedService gRPC endpoint + bearer secret.
+  rpc GetApiEndpoint(google.protobuf.Empty) returns (ApiEndpoint);
+
+  // Lifecycle operations (all validate with `sing-box check` before mutating live runtime).
+  rpc StartInstance(StartInstanceRequest) returns (InstanceActionResponse);
+  rpc ReloadInstance(StartInstanceRequest) returns (InstanceActionResponse);
+  rpc StopInstance(google.protobuf.Empty) returns (InstanceActionResponse);
+
+  // Run allowlisted `sing-box check` on candidate config JSON without touching live instance.
+  rpc CheckConfig(CheckConfigRequest) returns (CheckConfigResponse);
+
+  // System proxy control (managed by daemon with owner-session awareness).
+  rpc GetSystemProxy(google.protobuf.Empty) returns (SystemProxyState);
+  rpc SetSystemProxy(SetSystemProxyRequest) returns (SystemProxyState);
+
+  // OS elevated service (systemd / Windows SCM / macOS LaunchDaemon) status.
+  rpc GetServiceInstallStatus(google.protobuf.Empty) returns (ServiceInstallStatus);
+
+  // Allowlisted sing-box binary discovery, selection, and verified installation.
+  rpc ListBinaries(google.protobuf.Empty) returns (BinaryList);
+  rpc SelectBinary(SelectBinaryRequest) returns (BinaryInfo);
+  rpc InstallBinary(InstallBinaryRequest) returns (stream BinaryInstallProgress);
+}
+
+enum PrivilegeMode {
+  PRIVILEGE_MODE_UNSPECIFIED = 0;
+  PRIVILEGE_MODE_USER = 1;
+  PRIVILEGE_MODE_SYSTEM = 2;
+}
+
+message DaemonInfo {
+  string daemon_version = 1;
+  PrivilegeMode privilege_mode = 2;
+  string os = 3;
+  string arch = 4;
+  string socket_path = 5;
+  BinaryInfo active_binary = 6;
+}
+
+enum InstanceStatus {
+  INSTANCE_STATUS_UNSPECIFIED = 0;
+  INSTANCE_STATUS_STOPPED = 1;
+  INSTANCE_STATUS_STARTING = 2;
+  INSTANCE_STATUS_RUNNING = 3;
+  INSTANCE_STATUS_RELOADING = 4;
+  INSTANCE_STATUS_FAILED = 5;
+}
+
+message InstanceState {
+  InstanceStatus status = 1;
+  string profile_id = 2;
+  string compiled_hash = 3;
+  uint32 pid = 4;
+  int64 started_at_unix_ms = 5;
+  bool tun_active = 6;
+  bool system_proxy_enabled = 7;
+  string last_error = 8;
+  bool rolled_back = 9;
+}
+
+message ApiEndpoint {
+  bool available = 1;
+  string url = 2;
+  string secret = 3;
+}
+
+message StartInstanceRequest {
+  string profile_id = 1;
+  // Compiled sing-box JSON payload (without final loopback port/secret, or with placeholder
+  // that sbxd replaces with an ephemeral port and 256-bit secret).
+  string compiled_json = 2;
+  // Optional SHA-256 hex digest of the compiled config before ephemeral API injection.
+  string compiled_hash = 3;
+  // Optional system proxy intent derived from the Ingress module.
+  bool enable_system_proxy = 4;
+  string system_proxy_host = 5;
+  uint32 system_proxy_port = 6;
+  repeated string bypass_domains = 7;
+}
+
+message InstanceActionResponse {
+  bool ok = 1;
+  string message = 2;
+  InstanceState state = 3;
+}
+
+message CheckConfigRequest {
+  string compiled_json = 1;
+}
+
+message CheckConfigResponse {
+  bool ok = 1;
+  string stdout = 2;
+  string stderr = 3;
+  string error_summary = 4;
+}
+
+message SystemProxyState {
+  bool supported = 1;
+  bool enabled = 2;
+  string host = 3;
+  uint32 port = 4;
+  repeated string bypass_domains = 5;
+  string backend = 6;
+}
+
+message SetSystemProxyRequest {
+  bool enabled = 1;
+  string host = 2;
+  uint32 port = 3;
+  repeated string bypass_domains = 4;
+}
+
+message ServiceInstallStatus {
+  bool supported = 1;
+  bool installed = 2;
+  bool running = 3;
+  string backend = 4;
+  string detail = 5;
+}
+
+message BinaryInfo {
+  string path = 1;
+  string version = 2;
+  repeated string tags = 3;
+  bool allowlisted = 4;
+  bool managed = 5;
+  bool active = 6;
+  bool version_supported = 7;
+}
+
+message BinaryList {
+  repeated BinaryInfo binaries = 1;
+}
+
+message SelectBinaryRequest {
+  string path = 1;
+}
+
+message InstallBinaryRequest {
+  // e.g. "1.14.10" or "latest"
+  string version = 1;
+}
+
+message BinaryInstallProgress {
+  string stage = 1;
+  uint64 downloaded_bytes = 2;
+  uint64 total_bytes = 3;
+  bool done = 4;
+  string error = 5;
+  BinaryInfo installed = 6;
+}

@@ -1,0 +1,19 @@
+[package]
+name = "sbx-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+futures-core.workspace = true
+futures-util.workspace = true
+http.workspace = true
+hyper-util.workspace = true
+sbx-core.workspace = true
+sbx-proto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tower.workspace = true
+tracing.workspace = true
