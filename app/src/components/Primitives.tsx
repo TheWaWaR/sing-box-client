@@ -23,8 +23,12 @@ export function SectionCard(props: SectionCardProps): JSX.Element {
       style={{
         borderWidth: 1,
         borderRadius: terminal ? 0 : 8,
-        padding: terminal ? 4 : 14,
+        paddingHorizontal: terminal ? 8 : 14,
+        paddingVertical: terminal ? 0 : 14,
         gap: terminal ? 4 : 10,
+        minWidth: 0,
+        maxWidth: "100%",
+        overflow: "hidden",
       }}
     >
       <View
@@ -33,15 +37,26 @@ export function SectionCard(props: SectionCardProps): JSX.Element {
           alignItems: "center",
           justifyContent: "space-between",
           flexWrap: "wrap",
-          gap: terminal ? 4 : 8,
+          gap: 8,
+          minWidth: 0,
         }}
       >
-        <View style={{ flexShrink: 1, gap: terminal ? 1 : 2 }}>
+        <View
+          style={{
+            flexShrink: 1,
+            minWidth: 0,
+            maxWidth: "100%",
+            gap: terminal ? 1 : 2,
+          }}
+        >
           <Text
             class="text-card-foreground"
             style={{
               fontSize: terminal ? 13 : 15,
               fontWeight: "bold",
+              flexShrink: 1,
+              minWidth: 0,
+              maxWidth: "100%",
             }}
           >
             {props.title}
@@ -50,7 +65,12 @@ export function SectionCard(props: SectionCardProps): JSX.Element {
             {(subtitle) => (
               <Text
                 class="text-muted-foreground"
-                style={{ fontSize: terminal ? 11 : 12 }}
+                style={{
+                  fontSize: terminal ? 11 : 12,
+                  flexShrink: 1,
+                  minWidth: 0,
+                  maxWidth: "100%",
+                }}
               >
                 {subtitle()}
               </Text>
@@ -60,17 +80,18 @@ export function SectionCard(props: SectionCardProps): JSX.Element {
         <If when={props.actions !== undefined && props.actions !== null}>
           <View
             style={{
-              flexDirection: "row",
-              alignItems: "center",
-              flexWrap: "wrap",
+              flexDirection: "column",
               gap: terminal ? 4 : 6,
+              flexShrink: 1,
+              minWidth: 0,
+              maxWidth: "100%",
             }}
           >
             {props.actions}
           </View>
         </If>
       </View>
-      <View style={{ gap: terminal ? 4 : 8 }}>{props.children}</View>
+      <View style={{ gap: terminal ? 4 : 8, minWidth: 0 }}>{props.children}</View>
     </View>
   );
 }
@@ -97,10 +118,14 @@ function statusBadgeContainerClass(tone: StatusTone): string {
 function statusBadgeBoxStyle(tone: StatusTone, terminal: boolean): ViewStyle {
   const base: ViewStyle = {
     alignSelf: "flex-start",
-    paddingHorizontal: terminal ? 4 : 8,
+    paddingHorizontal: 8,
     paddingVertical: terminal ? 0 : 2,
     borderRadius: terminal ? 0 : 999,
     borderWidth: terminal ? 0 : 1,
+    flexShrink: 1,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflow: "hidden",
   };
   switch (tone) {
     case "ok":
@@ -153,6 +178,9 @@ export function StatusBadge(props: StatusBadgeProps): JSX.Element {
           fontSize: terminal ? 11 : 12,
           fontWeight: "600",
           color: statusBadgeTextColor(props.tone ?? "muted"),
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         {props.label}
@@ -214,12 +242,16 @@ export function ActionButton(props: ActionButtonProps): JSX.Element {
       }}
       class={actionButtonClass(props.variant ?? "secondary")}
       style={{
-        paddingHorizontal: terminal ? 6 : 11,
-        paddingVertical: terminal ? 1 : 6,
+        paddingHorizontal: terminal ? 8 : 11,
+        paddingVertical: terminal ? 0 : 6,
         borderRadius: terminal ? 0 : 6,
         borderWidth: terminal || (props.variant ?? "secondary") === "ghost" ? 0 : 1,
         alignItems: "center",
         justifyContent: "center",
+        flexShrink: 1,
+        minWidth: 0,
+        maxWidth: "100%",
+        overflow: "hidden",
         opacity: props.disabled ? 0.45 : 1,
       }}
     >
@@ -229,6 +261,10 @@ export function ActionButton(props: ActionButtonProps): JSX.Element {
           fontSize: terminal ? 12 : 13,
           fontWeight: (props.variant ?? "secondary") === "primary" ? "600" : "500",
           color: (props.variant ?? "secondary") === "danger" ? "#ffffff" : undefined,
+          textAlign: "center",
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         {props.label}
@@ -262,12 +298,16 @@ export function ChipButton(props: ChipButtonProps): JSX.Element {
       }}
       class={props.active ? "bg-primary border-primary" : "bg-secondary border-border"}
       style={{
-        paddingHorizontal: terminal ? 6 : 10,
-        paddingVertical: terminal ? 1 : 5,
+        paddingHorizontal: terminal ? 8 : 10,
+        paddingVertical: terminal ? 0 : 5,
         borderRadius: terminal ? 0 : 999,
         borderWidth: terminal ? 0 : 1,
         alignItems: "center",
         justifyContent: "center",
+        flexShrink: 1,
+        minWidth: 0,
+        maxWidth: "100%",
+        overflow: "hidden",
         opacity: props.disabled ? 0.45 : 1,
       }}
     >
@@ -276,6 +316,10 @@ export function ChipButton(props: ChipButtonProps): JSX.Element {
         style={{
           fontSize: terminal ? 12 : 12,
           fontWeight: props.active ? "bold" : "normal",
+          textAlign: "center",
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         {props.label}
@@ -299,15 +343,21 @@ export function KeyValueRow(props: KeyValueRowProps): JSX.Element {
         flexDirection: "row",
         alignItems: "center",
         justifyContent: "space-between",
-        gap: terminal ? 4 : 12,
+        flexWrap: "wrap",
+        gap: terminal ? 8 : 12,
         paddingVertical: terminal ? 0 : 2,
+        minWidth: 0,
+        maxWidth: "100%",
+        overflow: "hidden",
       }}
     >
       <Text
         class="text-muted-foreground"
         style={{
           fontSize: terminal ? 12 : 13,
-          flexShrink: 0,
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         {props.label}
@@ -319,6 +369,8 @@ export function KeyValueRow(props: KeyValueRowProps): JSX.Element {
           fontFamily: props.mono ? "monospace" : undefined,
           textAlign: "right",
           flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         {props.value}
@@ -341,12 +393,15 @@ export function FieldInput(props: FieldInputProps): JSX.Element {
   const terminal = isTerminal();
 
   return (
-    <View style={{ gap: terminal ? 2 : 4 }}>
+    <View style={{ gap: terminal ? 2 : 4, minWidth: 0, maxWidth: "100%" }}>
       <Text
         class="text-muted-foreground"
         style={{
           fontSize: terminal ? 11 : 12,
           fontWeight: "500",
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         {props.label}
@@ -362,9 +417,12 @@ export function FieldInput(props: FieldInputProps): JSX.Element {
         onChange={(event) => props.onChange(event.value)}
         class="bg-background text-foreground border-input"
         style={{
+          width: "100%",
+          minWidth: 0,
+          maxWidth: "100%",
           borderWidth: 1,
           borderRadius: terminal ? 0 : 6,
-          paddingHorizontal: terminal ? 4 : 10,
+          paddingHorizontal: terminal ? 8 : 10,
           paddingVertical: terminal ? 2 : 7,
           fontSize: terminal ? 12 : 13,
           minHeight: props.multiline ? (terminal ? 54 : 96) : terminal ? 22 : 34,
@@ -388,7 +446,14 @@ export function FieldSwitch(props: FieldSwitchProps): JSX.Element {
   const terminal = isTerminal();
 
   return (
-    <View style={{ gap: terminal ? 1 : 3 }}>
+    <View
+      style={{
+        gap: terminal ? 1 : 3,
+        minWidth: 0,
+        maxWidth: "100%",
+        flexShrink: 1,
+      }}
+    >
       <Switch
         testID={props.testId}
         checked={props.checked}
@@ -396,12 +461,15 @@ export function FieldSwitch(props: FieldSwitchProps): JSX.Element {
         accessibilityLabel={props.label}
         onChange={(event) => props.onChange(event.checked)}
         class="flex-row items-center gap-2"
-        trackClass="w-9 h-5 rounded-full bg-muted checked:bg-primary p-0.5"
+        trackClass="w-9 h-5 shrink-0 rounded-full bg-muted checked:bg-primary p-0.5"
+        trackStyle={{ flexShrink: 0 }}
         thumbClass="w-4 h-4 rounded-full bg-background checked:translate-x-4"
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: terminal ? 4 : 8,
+          gap: 8,
+          minWidth: 0,
+          maxWidth: "100%",
           opacity: props.disabled ? 0.5 : 1,
         }}
       >
@@ -410,6 +478,8 @@ export function FieldSwitch(props: FieldSwitchProps): JSX.Element {
           style={{
             fontSize: terminal ? 12 : 13,
             fontWeight: "500",
+            flexShrink: 1,
+            minWidth: 0,
           }}
         >
           {props.label}
@@ -422,6 +492,9 @@ export function FieldSwitch(props: FieldSwitchProps): JSX.Element {
             style={{
               fontSize: terminal ? 11 : 12,
               paddingLeft: terminal ? 0 : 44,
+              flexShrink: 1,
+              minWidth: 0,
+              maxWidth: "100%",
             }}
           >
             {description()}
@@ -449,17 +522,26 @@ export function BannerBar(props: BannerBarProps): JSX.Element {
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: terminal ? 4 : 10,
-          paddingHorizontal: terminal ? 6 : 14,
-          paddingVertical: terminal ? 2 : 8,
+          flexWrap: "wrap",
+          gap: terminal ? 8 : 10,
+          paddingHorizontal: terminal ? 8 : 14,
+          paddingVertical: terminal ? 0 : 8,
           borderBottomWidth: 1,
+          minWidth: 0,
+          maxWidth: "100%",
+          maxHeight: terminal ? 96 : 160,
+          overflow: "hidden",
           backgroundColor: props.error ? "#b91c1c26" : "#15803d22",
           borderBottomColor: props.error ? "#ef4444" : "#22c55e",
         }}
       >
         <Text
           style={{
-            flex: 1,
+            flexGrow: 1,
+            flexShrink: 1,
+            flexBasis: terminal ? 120 : 180,
+            minWidth: 0,
+            maxWidth: "100%",
             fontSize: terminal ? 12 : 13,
             color: props.error ? "#ef4444" : "#22c55e",
             fontWeight: "500",

@@ -234,94 +234,145 @@ function PendingImportCard(props: { store: AppStore }): JSX.Element {
   return (
     <If when={props.store.pendingImport()}>
       {(item) => (
+        <View
+          testID="pending-import-card"
+          class="bg-card border-border"
+          style={{
+            paddingHorizontal: terminal ? 6 : 14,
+            paddingVertical: terminal ? 4 : 10,
+            gap: terminal ? 4 : 8,
+            borderBottomWidth: 1,
+            minWidth: 0,
+            maxWidth: "100%",
+            maxHeight: terminal ? 120 : 200,
+            overflow: "hidden",
+            backgroundColor: item().insecureHttp ? "#b4530922" : "#2563eb18",
+            borderBottomColor: item().insecureHttp ? "#f59e0b" : "#3b82f6",
+          }}
+        >
           <View
-            testID="pending-import-card"
-            class="bg-card border-border"
             style={{
-              paddingHorizontal: terminal ? 6 : 14,
-              paddingVertical: terminal ? 4 : 10,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
               gap: terminal ? 4 : 8,
-              borderBottomWidth: 1,
-              backgroundColor: item().insecureHttp ? "#b4530922" : "#2563eb18",
-              borderBottomColor: item().insecureHttp ? "#f59e0b" : "#3b82f6",
+              minWidth: 0,
             }}
           >
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "space-between",
                 flexWrap: "wrap",
-                gap: terminal ? 4 : 8,
+                gap: terminal ? 4 : 6,
+                flexShrink: 1,
+                minWidth: 0,
+                maxWidth: "100%",
               }}
             >
-              <View
+              <Text
+                class="text-foreground"
                 style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  gap: terminal ? 4 : 6,
+                  fontSize: terminal ? 12 : 13,
+                  fontWeight: "bold",
                   flexShrink: 1,
+                  minWidth: 0,
+                  maxWidth: "100%",
                 }}
               >
-                <Text
-                  class="text-foreground"
-                  style={{ fontSize: terminal ? 12 : 13, fontWeight: "bold" }}
-                >
-                  {`Confirm Import: ${item().suggestedName}`}
-                </Text>
+                {`Confirm Import: ${item().suggestedName}`}
+              </Text>
+              <StatusBadge
+                label={item().origin === "deeplink" ? "Deep Link" : "Clipboard"}
+                tone="accent"
+              />
+              <StatusBadge
+                label={
+                  item().kind === "remote_source"
+                    ? "Remote Source"
+                    : item().kind === "passthrough_profile"
+                      ? "Passthrough Profile"
+                      : "Node Source"
+                }
+                tone="muted"
+              />
+              <If when={Boolean(item().insecureHttp)}>
                 <StatusBadge
-                  label={item().origin === "deeplink" ? "Deep Link" : "Clipboard"}
-                  tone="accent"
+                  label="Cleartext HTTP"
+                  tone="warn"
+                  testId="pending-import-http-warning"
                 />
-                <StatusBadge
-                  label={
-                    item().kind === "remote_source"
-                      ? "Remote Source"
-                      : item().kind === "passthrough_profile"
-                        ? "Passthrough Profile"
-                        : "Node Source"
-                  }
-                  tone="muted"
-                />
-                <If when={Boolean(item().insecureHttp)}>
-                  <StatusBadge
-                    label="Cleartext HTTP"
-                    tone="warn"
-                    testId="pending-import-http-warning"
-                  />
-                </If>
-              </View>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: terminal ? 4 : 6 }}>
-                <ActionButton
-                  label="Confirm Import"
-                  variant="primary"
-                  disabled={props.store.busy()}
-                  onPress={() => {
-                    void props.store.confirmPendingImport();
-                  }}
-                  testId="pending-import-confirm"
-                />
-                <ActionButton
-                  label="Cancel"
-                  variant="secondary"
-                  onPress={() => props.store.dismissPendingImport()}
-                  testId="pending-import-cancel"
-                />
-              </View>
+              </If>
             </View>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: terminal ? 4 : 6,
+                flexShrink: 1,
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
+            >
+              <ActionButton
+                label="Confirm Import"
+                variant="primary"
+                disabled={props.store.busy()}
+                onPress={() => {
+                  void props.store.confirmPendingImport();
+                }}
+                testId="pending-import-confirm"
+              />
+              <ActionButton
+                label="Cancel"
+                variant="secondary"
+                onPress={() => props.store.dismissPendingImport()}
+                testId="pending-import-cancel"
+              />
+            </View>
+          </View>
+          <Scroll
+            testID="pending-import-scroll"
+            style={{
+              minWidth: 0,
+              minHeight: 0,
+              maxHeight: terminal ? 64 : 110,
+            }}
+            contentStyle={{
+              gap: terminal ? 3 : 6,
+              minWidth: 0,
+              maxWidth: "100%",
+            }}
+          >
             <Text
               class="text-muted-foreground"
-              style={{ fontSize: terminal ? 11 : 12, fontFamily: "monospace" }}
+              style={{
+                fontSize: terminal ? 11 : 12,
+                fontFamily: "monospace",
+                flexShrink: 1,
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
             >
               {`Action: ${item().action} · Target: ${item().displayTarget}`}
             </Text>
             <If when={Boolean(item().insecureHttp)}>
-              <Text style={{ fontSize: terminal ? 11 : 12, color: "#f59e0b" }}>
+              <Text
+                style={{
+                  fontSize: terminal ? 11 : 12,
+                  color: "#f59e0b",
+                  flexShrink: 1,
+                  minWidth: 0,
+                  maxWidth: "100%",
+                }}
+              >
                 Warning: This remote Source uses unencrypted http:// and may be intercepted or tampered with in transit.
               </Text>
             </If>
-          </View>
+          </Scroll>
+        </View>
       )}
     </If>
   );
@@ -336,7 +387,7 @@ function SidebarNavSection(props: {
   store: AppStore;
 }): JSX.Element {
   return (
-    <View style={{ gap: 4 }}>
+    <View style={{ gap: 4, minWidth: 0 }}>
       <Text
         class="text-muted-foreground"
         style={{
@@ -344,6 +395,9 @@ function SidebarNavSection(props: {
           fontWeight: "600",
           paddingHorizontal: 6,
           letterSpacing: 0.5,
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         {props.heading}
@@ -363,6 +417,9 @@ function SidebarNavSection(props: {
                 paddingVertical: 7,
                 borderRadius: 6,
                 alignItems: "flex-start",
+                minWidth: 0,
+                maxWidth: "100%",
+                overflow: "hidden",
               }}
             >
               <Text
@@ -374,6 +431,9 @@ function SidebarNavSection(props: {
                 style={{
                   fontSize: 13,
                   fontWeight: active() ? "600" : "normal",
+                  flexShrink: 1,
+                  minWidth: 0,
+                  maxWidth: "100%",
                 }}
               >
                 {item().label}
@@ -474,7 +534,10 @@ export function AppShell(props: AppShellProps): JSX.Element {
 
   if (terminal) {
     return (
-      <View class="bg-background" style={{ flex: 1 }}>
+      <View
+        class="bg-background"
+        style={{ flex: 1, minWidth: 0, minHeight: 0, overflow: "hidden" }}
+      >
         <View
           class="bg-card border-border"
           style={{
@@ -485,11 +548,19 @@ export function AppShell(props: AppShellProps): JSX.Element {
             paddingHorizontal: 4,
             paddingVertical: 2,
             borderBottomWidth: 1,
+            minWidth: 0,
+            overflow: "hidden",
           }}
         >
           <Text
             class="text-primary"
-            style={{ fontSize: 12, fontWeight: "bold", paddingRight: 4 }}
+            style={{
+              fontSize: 12,
+              fontWeight: "bold",
+              paddingRight: 4,
+              flexShrink: 1,
+              minWidth: 0,
+            }}
           >
             sbx
           </Text>
@@ -516,6 +587,8 @@ export function AppShell(props: AppShellProps): JSX.Element {
             paddingHorizontal: 4,
             paddingVertical: 2,
             borderBottomWidth: 1,
+            minWidth: 0,
+            overflow: "hidden",
           }}
         >
           <View
@@ -524,19 +597,45 @@ export function AppShell(props: AppShellProps): JSX.Element {
               alignItems: "center",
               flexWrap: "wrap",
               gap: 6,
+              flexShrink: 1,
+              minWidth: 0,
+              maxWidth: "100%",
             }}
           >
             <Button
               testID="tui-target-cycle"
               onPress={cycleTarget}
               class="bg-secondary"
-              style={{ paddingHorizontal: 4, paddingVertical: 0 }}
+              style={{
+                paddingHorizontal: 4,
+                paddingVertical: 0,
+                flexShrink: 1,
+                minWidth: 0,
+                maxWidth: "100%",
+                overflow: "hidden",
+              }}
             >
-              <Text class="text-secondary-foreground" style={{ fontSize: 11 }}>
+              <Text
+                class="text-secondary-foreground"
+                style={{
+                  fontSize: 11,
+                  flexShrink: 1,
+                  minWidth: 0,
+                  maxWidth: "100%",
+                }}
+              >
                 {`Target: ${resolveActiveTarget(props.store)?.name ?? "Local"}`}
               </Text>
             </Button>
-            <Text class="text-foreground" style={{ fontSize: 11 }}>
+            <Text
+              class="text-foreground"
+              style={{
+                fontSize: 11,
+                flexShrink: 1,
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
+            >
               {`Profile: ${resolveActiveProfileName(props.store)}`}
             </Text>
             <StatusBadge
@@ -550,7 +649,11 @@ export function AppShell(props: AppShellProps): JSX.Element {
             style={{
               flexDirection: "row",
               alignItems: "center",
+              flexWrap: "wrap",
               gap: 4,
+              flexShrink: 1,
+              minWidth: 0,
+              maxWidth: "100%",
             }}
           >
             <If
@@ -598,7 +701,11 @@ export function AppShell(props: AppShellProps): JSX.Element {
 
         <PendingImportCard store={props.store} />
 
-        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 4, gap: 4 }}>
+        <Scroll
+          testID="shell-main-scroll"
+          style={{ flex: 1, minWidth: 0, minHeight: 0 }}
+          contentStyle={{ padding: 4, gap: 4, minWidth: 0, maxWidth: "100%" }}
+        >
           {props.renderScreen(props.store.screen())}
         </Scroll>
       </View>
@@ -606,26 +713,58 @@ export function AppShell(props: AppShellProps): JSX.Element {
   }
 
   return (
-    <View class="bg-background" style={{ flex: 1, flexDirection: "row" }}>
+    <View
+      class="bg-background"
+      style={{
+        flex: 1,
+        flexDirection: "row",
+        minWidth: 0,
+        minHeight: 0,
+        overflow: "hidden",
+      }}
+    >
       <View
         class="bg-sidebar border-sidebar-border"
         style={{
           width: 210,
+          maxWidth: "40%",
+          flexShrink: 0,
+          minWidth: 0,
+          minHeight: 0,
+          overflow: "hidden",
           borderRightWidth: 1,
           padding: 12,
           gap: 14,
           justifyContent: "space-between",
         }}
       >
-        <Scroll style={{ flex: 1 }} contentStyle={{ gap: 14 }}>
-          <View style={{ gap: 2, paddingHorizontal: 4 }}>
+        <Scroll
+          testID="shell-sidebar-scroll"
+          style={{ flex: 1, minWidth: 0, minHeight: 0 }}
+          contentStyle={{ gap: 14, minWidth: 0, maxWidth: "100%" }}
+        >
+          <View style={{ gap: 2, paddingHorizontal: 4, minWidth: 0 }}>
             <Text
               class="text-sidebar-foreground"
-              style={{ fontSize: 18, fontWeight: "bold" }}
+              style={{
+                fontSize: 18,
+                fontWeight: "bold",
+                flexShrink: 1,
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
             >
               sbx
             </Text>
-            <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
+            <Text
+              class="text-muted-foreground"
+              style={{
+                fontSize: 11,
+                flexShrink: 1,
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
+            >
               {props.store.instanceVersion()
                 ? `sing-box ${props.store.instanceVersion()}`
                 : "sing-box client"}
@@ -642,6 +781,9 @@ export function AppShell(props: AppShellProps): JSX.Element {
             borderTopWidth: 1,
             paddingTop: 10,
             gap: 6,
+            minWidth: 0,
+            maxHeight: "45%",
+            overflow: "hidden",
           }}
         >
           <View
@@ -649,11 +791,20 @@ export function AppShell(props: AppShellProps): JSX.Element {
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 4,
+              minWidth: 0,
             }}
           >
             <Text
               class="text-muted-foreground"
-              style={{ fontSize: 11, fontWeight: "600", letterSpacing: 0.5 }}
+              style={{
+                fontSize: 11,
+                fontWeight: "600",
+                letterSpacing: 0.5,
+                flexShrink: 1,
+                minWidth: 0,
+              }}
             >
               TARGET
             </Text>
@@ -668,7 +819,17 @@ export function AppShell(props: AppShellProps): JSX.Element {
               tone={props.store.targetStatus()?.connected ? "ok" : "muted"}
             />
           </View>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          <Scroll
+            testID="shell-targets-scroll"
+            style={{ maxHeight: 140, minWidth: 0, minHeight: 0 }}
+            contentStyle={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              gap: 6,
+              minWidth: 0,
+              maxWidth: "100%",
+            }}
+          >
             <Each of={props.store.settings().targets} key={(t) => t.id}>
               {(target) => (
                 <ChipButton
@@ -679,11 +840,18 @@ export function AppShell(props: AppShellProps): JSX.Element {
                 />
               )}
             </Each>
-          </View>
+          </Scroll>
         </View>
       </View>
 
-      <View style={{ flex: 1, minWidth: 0 }}>
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          minHeight: 0,
+          overflow: "hidden",
+        }}
+      >
         <View
           class="bg-card border-border"
           style={{
@@ -695,6 +863,8 @@ export function AppShell(props: AppShellProps): JSX.Element {
             paddingHorizontal: 16,
             paddingVertical: 10,
             borderBottomWidth: 1,
+            minWidth: 0,
+            overflow: "hidden",
           }}
         >
           <View
@@ -703,11 +873,20 @@ export function AppShell(props: AppShellProps): JSX.Element {
               alignItems: "center",
               flexWrap: "wrap",
               gap: 10,
+              flexShrink: 1,
+              minWidth: 0,
+              maxWidth: "100%",
             }}
           >
             <Text
               class="text-card-foreground"
-              style={{ fontSize: 14, fontWeight: "600" }}
+              style={{
+                fontSize: 14,
+                fontWeight: "600",
+                flexShrink: 1,
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
             >
               {`Profile: ${resolveActiveProfileName(props.store)}`}
             </Text>
@@ -730,6 +909,9 @@ export function AppShell(props: AppShellProps): JSX.Element {
               alignItems: "center",
               flexWrap: "wrap",
               gap: 6,
+              flexShrink: 1,
+              minWidth: 0,
+              maxWidth: "100%",
             }}
           >
             <ActionButton
@@ -783,7 +965,11 @@ export function AppShell(props: AppShellProps): JSX.Element {
 
         <PendingImportCard store={props.store} />
 
-        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 16, gap: 12 }}>
+        <Scroll
+          testID="shell-main-scroll"
+          style={{ flex: 1, minWidth: 0, minHeight: 0 }}
+          contentStyle={{ padding: 16, gap: 12, minWidth: 0, maxWidth: "100%" }}
+        >
           {props.renderScreen(props.store.screen())}
         </Scroll>
       </View>

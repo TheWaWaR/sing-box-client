@@ -542,7 +542,7 @@ export function SourcesScreen(props: { store: AppStore }) {
         />
       }
     >
-      <View style={{ gap: 8 }}>
+      <View style={{ gap: 8, minWidth: 0 }}>
         <Each of={store.sources()} key={(s) => s.source.id}>
           {(entry) => {
             const src = () => entry().source;
@@ -555,7 +555,14 @@ export function SourcesScreen(props: { store: AppStore }) {
                     ? "bg-accent border border-primary rounded"
                     : "bg-card border border-border rounded"
                 }
-                style={{ padding: terminal ? 6 : 10, gap: 6, cursor: "pointer" }}
+                style={{
+                  padding: terminal ? 6 : 10,
+                  gap: 6,
+                  cursor: "pointer",
+                  minWidth: 0,
+                  maxWidth: "100%",
+                  overflow: "hidden",
+                }}
                 onPress={() => requestSelectSource(entry())}
                 testID={`source-item-${src().id}`}
               >
@@ -566,15 +573,48 @@ export function SourcesScreen(props: { store: AppStore }) {
                     alignItems: "center",
                     flexWrap: "wrap",
                     gap: 6,
+                    minWidth: 0,
                   }}
                 >
-                  <View style={{ gap: 2 }}>
-                    <Text class="text-foreground font-semibold">{src().name}</Text>
-                    <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                  <View
+                    style={{
+                      flexGrow: 1,
+                      flexShrink: 1,
+                      flexBasis: 110,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                      gap: 2,
+                    }}
+                  >
+                    <Text
+                      class="text-foreground font-semibold"
+                      style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                    >
+                      {src().name}
+                    </Text>
+                    <Text
+                      class="text-muted-foreground"
+                      style={{
+                        fontSize: 12,
+                        flexShrink: 1,
+                        minWidth: 0,
+                        maxWidth: "100%",
+                      }}
+                    >
                       {src().id}
                     </Text>
                   </View>
-                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 6,
+                      flexShrink: 1,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
                     <If when={isSelected() && isDirty()}>
                       <StatusBadge label="Unsaved" tone="warn" />
                     </If>
@@ -596,14 +636,34 @@ export function SourcesScreen(props: { store: AppStore }) {
                     alignItems: "center",
                     flexWrap: "wrap",
                     gap: 6,
+                    minWidth: 0,
+                    maxWidth: "100%",
                   }}
                 >
-                  <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                  <Text
+                    class="text-muted-foreground"
+                    style={{
+                      fontSize: 12,
+                      flexShrink: 1,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
                     {summary()
                       ? `${summary()!.outboundsCount} outbounds, ${summary()!.endpointsCount} endpoints`
                       : "No cached snapshot"}
                   </Text>
-                  <View style={{ flexDirection: "row", gap: 6 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: 6,
+                      flexShrink: 1,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
                     <ActionButton
                       label={src().enabled ? "Disable" : "Enable"}
                       variant="ghost"
@@ -623,7 +683,10 @@ export function SourcesScreen(props: { store: AppStore }) {
         </Each>
 
         <If when={store.sources().length === 0}>
-          <Text class="text-muted-foreground">
+          <Text
+            class="text-muted-foreground"
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
             No Sources yet. Press "+ New Source" to create a manual or remote Source.
           </Text>
         </If>
@@ -632,23 +695,60 @@ export function SourcesScreen(props: { store: AppStore }) {
   );
 
   const detailColumn = (
-    <View style={{ flex: 1, gap: terminal ? 8 : 12 }}>
+    <View
+      style={
+        terminal
+          ? { width: "100%", minWidth: 0, gap: 8 }
+          : {
+              flexGrow: 999,
+              flexShrink: 1,
+              flexBasis: 380,
+              minWidth: 0,
+              maxWidth: "100%",
+              gap: 12,
+            }
+      }
+    >
       <If when={pendingSwitch()}>
         {(pending) => (
           <View
             testID="source-unsaved-confirm"
             class="bg-card border border-primary rounded"
-            style={{ padding: 10, gap: 8 }}
+            style={{
+              padding: terminal ? 6 : 10,
+              gap: 8,
+              minWidth: 0,
+              overflow: "hidden",
+            }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 6,
+                minWidth: 0,
+              }}
+            >
               <StatusBadge label="Unsaved Changes" tone="warn" />
-              <Text class="text-foreground font-semibold">
+              <Text
+                class="text-foreground font-semibold"
+                style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+              >
                 {creatingNew()
                   ? "New Source form has unsaved edits. Save before switching?"
                   : `Source "${selectedId()}" has unsaved edits. Save before switching?`}
               </Text>
             </View>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+              }}
+            >
               <ActionButton
                 label="Save & Switch"
                 variant="primary"
@@ -681,9 +781,18 @@ export function SourcesScreen(props: { store: AppStore }) {
         {(err) => (
           <View
             class="bg-destructive/15 border border-destructive rounded"
-            style={{ padding: 10 }}
+            style={{
+              padding: terminal ? 6 : 10,
+              minWidth: 0,
+              overflow: "hidden",
+            }}
           >
-            <Text class="text-destructive">{err()}</Text>
+            <Text
+              class="text-destructive"
+              style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+            >
+              {err()}
+            </Text>
           </View>
         )}
       </If>
@@ -692,7 +801,17 @@ export function SourcesScreen(props: { store: AppStore }) {
         title={creatingNew() ? "Create New Source" : `Source Settings: ${draftId() || "None"}`}
         subtitle="Sources refresh outbounds and endpoints independently without altering Routing, DNS, or Ingress"
         actions={
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 6,
+              flexShrink: 1,
+              minWidth: 0,
+              maxWidth: "100%",
+            }}
+          >
             <If when={isDirty()}>
               <StatusBadge label="Unsaved Changes" tone="warn" testId="badge-source-dirty" />
             </If>
@@ -724,9 +843,32 @@ export function SourcesScreen(props: { store: AppStore }) {
           </View>
         }
       >
-        <View style={{ gap: 10 }}>
-          <View style={{ flexDirection: terminal ? "column" : "row", gap: 10 }}>
-            <View style={{ flex: 1 }}>
+        <View style={{ gap: 10, minWidth: 0 }}>
+          <View
+            style={
+              terminal
+                ? { flexDirection: "column", gap: 10, minWidth: 0 }
+                : {
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    gap: 10,
+                    minWidth: 0,
+                  }
+            }
+          >
+            <View
+              style={
+                terminal
+                  ? { width: "100%", minWidth: 0 }
+                  : {
+                      flexGrow: 1,
+                      flexShrink: 1,
+                      flexBasis: 180,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }
+              }
+            >
               <If
                 when={creatingNew() || !selectedEntry()}
                 else={<KeyValueRow label="Source ID" value={draftId()} mono />}
@@ -740,7 +882,19 @@ export function SourcesScreen(props: { store: AppStore }) {
                 />
               </If>
             </View>
-            <View style={{ flex: 1 }}>
+            <View
+              style={
+                terminal
+                  ? { width: "100%", minWidth: 0 }
+                  : {
+                      flexGrow: 1,
+                      flexShrink: 1,
+                      flexBasis: 180,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }
+              }
+            >
               <FieldInput
                 label="Display Name"
                 value={draftName()}
@@ -751,11 +905,21 @@ export function SourcesScreen(props: { store: AppStore }) {
             </View>
           </View>
 
-          <View style={{ gap: 6 }}>
-            <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+          <View style={{ gap: 6, minWidth: 0 }}>
+            <Text
+              class="text-muted-foreground"
+              style={{ fontSize: 12, flexShrink: 1, minWidth: 0 }}
+            >
               Source Kind
             </Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                gap: 6,
+                minWidth: 0,
+              }}
+            >
               <Each of={SOURCE_KINDS} key={(k) => k.kind}>
                 {(item) => (
                   <ChipButton
@@ -770,16 +934,41 @@ export function SourcesScreen(props: { store: AppStore }) {
           </View>
 
           <If when={draftKind() !== "manual"}>
-            <View style={{ gap: 10 }}>
-              <FieldInput
-                label="Remote URL"
-                value={draftUrl()}
-                placeholder="https://example.com/nodes"
-                onChange={(v) => draftUrl.set(v)}
-                testId="input-source-url"
-              />
-              <View style={{ flexDirection: terminal ? "column" : "row", gap: 10 }}>
-                <View style={{ flex: 1 }}>
+            <View style={{ gap: 10, minWidth: 0 }}>
+              <View style={{ minWidth: 0, width: "100%" }}>
+                <FieldInput
+                  label="Remote URL"
+                  value={draftUrl()}
+                  placeholder="https://example.com/nodes"
+                  onChange={(v) => draftUrl.set(v)}
+                  testId="input-source-url"
+                />
+              </View>
+              <View
+                style={
+                  terminal
+                    ? { flexDirection: "column", gap: 10, minWidth: 0 }
+                    : {
+                        flexDirection: "row",
+                        flexWrap: "wrap",
+                        gap: 10,
+                        minWidth: 0,
+                      }
+                }
+              >
+                <View
+                  style={
+                    terminal
+                      ? { width: "100%", minWidth: 0 }
+                      : {
+                          flexGrow: 1,
+                          flexShrink: 1,
+                          flexBasis: 180,
+                          minWidth: 0,
+                          maxWidth: "100%",
+                        }
+                  }
+                >
                   <FieldInput
                     label="Update Interval (seconds)"
                     value={draftUpdateInterval()}
@@ -789,7 +978,19 @@ export function SourcesScreen(props: { store: AppStore }) {
                   />
                 </View>
                 <If when={draftKind() === "remote_json"}>
-                  <View style={{ flex: 1 }}>
+                  <View
+                    style={
+                      terminal
+                        ? { width: "100%", minWidth: 0 }
+                        : {
+                            flexGrow: 1,
+                            flexShrink: 1,
+                            flexBasis: 180,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }
+                    }
+                  >
                     <FieldInput
                       label="HTTP Client Tag (optional)"
                       value={draftHttpClient()}
@@ -831,8 +1032,15 @@ export function SourcesScreen(props: { store: AppStore }) {
               />
             }
           >
-            <View style={{ gap: 6 }}>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <View style={{ gap: 6, minWidth: 0 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  gap: 6,
+                  minWidth: 0,
+                }}
+              >
                 <StatusBadge label={`${res().outboundsCount} Outbounds`} tone="ok" />
                 <StatusBadge label={`${res().endpointsCount} Endpoints`} tone="accent" />
                 <StatusBadge
@@ -840,19 +1048,37 @@ export function SourcesScreen(props: { store: AppStore }) {
                   tone={res().warnings.length > 0 ? "warn" : "muted"}
                 />
               </View>
-              <KeyValueRow label="Content Hash" value={res().contentHash} mono />
-              <KeyValueRow label="Fetched At" value={formatTimestamp(res().fetchedAtUnixMs)} mono />
+              <View style={{ gap: 4, minWidth: 0, overflow: "hidden" }}>
+                <KeyValueRow label="Content Hash" value={res().contentHash} mono />
+                <KeyValueRow label="Fetched At" value={formatTimestamp(res().fetchedAtUnixMs)} mono />
+              </View>
               <If when={res().warnings.length > 0}>
                 <View
                   class="bg-muted/30 border border-border rounded"
-                  style={{ padding: 8, gap: 4 }}
+                  style={{
+                    padding: terminal ? 6 : 8,
+                    gap: 4,
+                    minWidth: 0,
+                    overflow: "hidden",
+                  }}
                 >
-                  <Text class="text-foreground font-semibold" style={{ fontSize: 12 }}>
+                  <Text
+                    class="text-foreground font-semibold"
+                    style={{ fontSize: 12, flexShrink: 1, minWidth: 0 }}
+                  >
                     Importer Warnings
                   </Text>
                   <Each of={res().warnings} key="index">
                     {(w) => (
-                      <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                      <Text
+                        class="text-muted-foreground"
+                        style={{
+                          fontSize: 12,
+                          flexShrink: 1,
+                          minWidth: 0,
+                          maxWidth: "100%",
+                        }}
+                      >
                         {`• ${w()}`}
                       </Text>
                     )}
@@ -869,7 +1095,17 @@ export function SourcesScreen(props: { store: AppStore }) {
           title={`Import Nodes into "${selectedId()}"`}
           subtitle="Supports vless://, vmess://, ss://, trojan://, hy2://, tuic://, anytls://, wg://, base64 URI lists, or native sing-box JSON"
           actions={
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 6,
+                flexShrink: 1,
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
+            >
               <ActionButton
                 label="Paste Clipboard"
                 variant="secondary"
@@ -894,14 +1130,16 @@ export function SourcesScreen(props: { store: AppStore }) {
             </View>
           }
         >
-          <FieldInput
-            label="Raw URIs / Base64 / Native sing-box JSON"
-            value={importText()}
-            placeholder="Paste one or more share URIs (vless://..., hy2://..., wg://...), base64 text, or sing-box JSON"
-            onChange={(v) => importText.set(v)}
-            multiline
-            testId="input-import-nodes"
-          />
+          <View style={{ minWidth: 0, width: "100%", overflow: "hidden" }}>
+            <FieldInput
+              label="Raw URIs / Base64 / Native sing-box JSON"
+              value={importText()}
+              placeholder="Paste one or more share URIs (vless://..., hy2://..., wg://...), base64 text, or sing-box JSON"
+              onChange={(v) => importText.set(v)}
+              multiline
+              testId="input-import-nodes"
+            />
+          </View>
         </SectionCard>
       </If>
 
@@ -916,7 +1154,17 @@ export function SourcesScreen(props: { store: AppStore }) {
                 : "No cached snapshot on disk yet"
           }
           actions={
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 6,
+                flexShrink: 1,
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
+            >
               <If when={Boolean(snapshot())}>
                 <ActionButton
                   label={inspectorExpanded() ? "Collapse Nodes" : "Expand Nodes"}
@@ -935,14 +1183,17 @@ export function SourcesScreen(props: { store: AppStore }) {
           <If
             when={Boolean(snapshot() || currentSnapshotSummary())}
             else={
-              <Text class="text-muted-foreground">
+              <Text
+                class="text-muted-foreground"
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
                 Import nodes above or press "Refresh Now" on a remote Source to populate the cached
                 snapshot.
               </Text>
             }
           >
-            <View style={{ gap: 10 }}>
-              <View style={{ gap: 4 }}>
+            <View style={{ gap: 10, minWidth: 0 }}>
+              <View style={{ gap: 4, minWidth: 0, overflow: "hidden" }}>
                 <KeyValueRow
                   label="Fetched At"
                   value={formatTimestamp(
@@ -974,15 +1225,27 @@ export function SourcesScreen(props: { store: AppStore }) {
                   <View
                     class="bg-muted/30 border border-border rounded"
                     style={{
-                      padding: 10,
+                      padding: terminal ? 6 : 10,
                       flexDirection: "row",
                       flexWrap: "wrap",
                       justifyContent: "space-between",
                       alignItems: "center",
                       gap: 8,
+                      minWidth: 0,
+                      overflow: "hidden",
                     }}
                   >
-                    <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                    <Text
+                      class="text-muted-foreground"
+                      style={{
+                        fontSize: 12,
+                        flexGrow: 1,
+                        flexShrink: 1,
+                        flexBasis: 160,
+                        minWidth: 0,
+                        maxWidth: "100%",
+                      }}
+                    >
                       {snapshot()
                         ? `Node list collapsed (${snapshot()!.outbounds.length + snapshot()!.endpoints.length} total nodes).`
                         : `Large snapshot (${(currentSnapshotSummary()?.outboundsCount ?? 0) + (currentSnapshotSummary()?.endpointsCount ?? 0)} nodes) deferred to keep navigation instant.`}
@@ -1006,8 +1269,8 @@ export function SourcesScreen(props: { store: AppStore }) {
                   </View>
                 }
               >
-                <View style={{ gap: 10 }}>
-                  <View style={{ gap: 6 }}>
+                <View style={{ gap: 10, minWidth: 0 }}>
+                  <View style={{ gap: 6, minWidth: 0 }}>
                     <View
                       style={{
                         flexDirection: "row",
@@ -1015,14 +1278,37 @@ export function SourcesScreen(props: { store: AppStore }) {
                         justifyContent: "space-between",
                         alignItems: "center",
                         gap: 6,
+                        minWidth: 0,
+                        maxWidth: "100%",
                       }}
                     >
-                      <Text class="text-foreground font-semibold">
+                      <Text
+                        class="text-foreground font-semibold"
+                        style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                      >
                         {`Outbounds (${filteredOutbounds().length})`}
                       </Text>
                       <If when={filteredOutbounds().length > SNAPSHOT_PAGE_SIZE}>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                          <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            gap: 4,
+                            flexShrink: 1,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }}
+                        >
+                          <Text
+                            class="text-muted-foreground"
+                            style={{
+                              fontSize: 12,
+                              flexShrink: 1,
+                              minWidth: 0,
+                              maxWidth: "100%",
+                            }}
+                          >
                             {`${clampedOutboundPage() * SNAPSHOT_PAGE_SIZE + 1}–${Math.min(
                               (clampedOutboundPage() + 1) * SNAPSHOT_PAGE_SIZE,
                               filteredOutbounds().length,
@@ -1052,9 +1338,16 @@ export function SourcesScreen(props: { store: AppStore }) {
 
                     <If
                       when={filteredOutbounds().length > 0}
-                      else={<Text class="text-muted-foreground">No outbounds match.</Text>}
+                      else={
+                        <Text
+                          class="text-muted-foreground"
+                          style={{ flexShrink: 1, minWidth: 0 }}
+                        >
+                          No outbounds match.
+                        </Text>
+                      }
                     >
-                      <View style={{ gap: 4 }}>
+                      <View style={{ gap: 4, minWidth: 0 }}>
                         <Each of={pagedOutbounds()} key="index">
                           {(ob) => (
                             <View
@@ -1066,20 +1359,47 @@ export function SourcesScreen(props: { store: AppStore }) {
                                 alignItems: "center",
                                 flexWrap: "wrap",
                                 gap: 6,
+                                minWidth: 0,
+                                overflow: "hidden",
                               }}
                             >
-                              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  flexWrap: "wrap",
+                                  gap: 6,
+                                  flexGrow: 1,
+                                  flexShrink: 1,
+                                  flexBasis: 140,
+                                  minWidth: 0,
+                                  maxWidth: "100%",
+                                }}
+                              >
                                 <StatusBadge
                                   label={String(ob().type ?? "unknown")}
                                   tone="accent"
                                 />
-                                <Text class="text-foreground font-semibold">
+                                <Text
+                                  class="text-foreground font-semibold"
+                                  style={{
+                                    flexShrink: 1,
+                                    minWidth: 0,
+                                    maxWidth: "100%",
+                                  }}
+                                >
                                   {String(ob().tag ?? "(untagged)")}
                                 </Text>
                               </View>
                               <Text
                                 class="text-muted-foreground"
-                                style={{ fontFamily: "monospace", fontSize: 12 }}
+                                style={{
+                                  fontFamily: "monospace",
+                                  fontSize: 12,
+                                  flexShrink: 1,
+                                  minWidth: 0,
+                                  maxWidth: "100%",
+                                }}
                               >
                                 {summarizeNodeEndpoint(ob())}
                               </Text>
@@ -1090,7 +1410,7 @@ export function SourcesScreen(props: { store: AppStore }) {
                     </If>
                   </View>
 
-                  <View style={{ gap: 6 }}>
+                  <View style={{ gap: 6, minWidth: 0 }}>
                     <View
                       style={{
                         flexDirection: "row",
@@ -1098,14 +1418,37 @@ export function SourcesScreen(props: { store: AppStore }) {
                         justifyContent: "space-between",
                         alignItems: "center",
                         gap: 6,
+                        minWidth: 0,
+                        maxWidth: "100%",
                       }}
                     >
-                      <Text class="text-foreground font-semibold">
+                      <Text
+                        class="text-foreground font-semibold"
+                        style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                      >
                         {`Endpoints (${filteredEndpoints().length})`}
                       </Text>
                       <If when={filteredEndpoints().length > SNAPSHOT_PAGE_SIZE}>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                          <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            gap: 4,
+                            flexShrink: 1,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }}
+                        >
+                          <Text
+                            class="text-muted-foreground"
+                            style={{
+                              fontSize: 12,
+                              flexShrink: 1,
+                              minWidth: 0,
+                              maxWidth: "100%",
+                            }}
+                          >
                             {`${clampedEndpointPage() * SNAPSHOT_PAGE_SIZE + 1}–${Math.min(
                               (clampedEndpointPage() + 1) * SNAPSHOT_PAGE_SIZE,
                               filteredEndpoints().length,
@@ -1135,9 +1478,16 @@ export function SourcesScreen(props: { store: AppStore }) {
 
                     <If
                       when={filteredEndpoints().length > 0}
-                      else={<Text class="text-muted-foreground">No endpoints match.</Text>}
+                      else={
+                        <Text
+                          class="text-muted-foreground"
+                          style={{ flexShrink: 1, minWidth: 0 }}
+                        >
+                          No endpoints match.
+                        </Text>
+                      }
                     >
-                      <View style={{ gap: 4 }}>
+                      <View style={{ gap: 4, minWidth: 0 }}>
                         <Each of={pagedEndpoints()} key="index">
                           {(ep) => (
                             <View
@@ -1149,20 +1499,47 @@ export function SourcesScreen(props: { store: AppStore }) {
                                 alignItems: "center",
                                 flexWrap: "wrap",
                                 gap: 6,
+                                minWidth: 0,
+                                overflow: "hidden",
                               }}
                             >
-                              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  flexWrap: "wrap",
+                                  gap: 6,
+                                  flexGrow: 1,
+                                  flexShrink: 1,
+                                  flexBasis: 140,
+                                  minWidth: 0,
+                                  maxWidth: "100%",
+                                }}
+                              >
                                 <StatusBadge
                                   label={String(ep().type ?? "endpoint")}
                                   tone="ok"
                                 />
-                                <Text class="text-foreground font-semibold">
+                                <Text
+                                  class="text-foreground font-semibold"
+                                  style={{
+                                    flexShrink: 1,
+                                    minWidth: 0,
+                                    maxWidth: "100%",
+                                  }}
+                                >
                                   {String(ep().tag ?? "(untagged)")}
                                 </Text>
                               </View>
                               <Text
                                 class="text-muted-foreground"
-                                style={{ fontFamily: "monospace", fontSize: 12 }}
+                                style={{
+                                  fontFamily: "monospace",
+                                  fontSize: 12,
+                                  flexShrink: 1,
+                                  minWidth: 0,
+                                  maxWidth: "100%",
+                                }}
                               >
                                 {summarizeNodeEndpoint(ep())}
                               </Text>
@@ -1182,15 +1559,35 @@ export function SourcesScreen(props: { store: AppStore }) {
   );
 
   return (
-    <View style={{ gap: terminal ? 8 : 14 }}>
+    <View style={{ gap: terminal ? 8 : 14, minWidth: 0 }}>
       <View
-        style={{
-          flexDirection: terminal ? "column" : "row",
-          alignItems: "stretch",
-          gap: terminal ? 8 : 14,
-        }}
+        style={
+          terminal
+            ? { flexDirection: "column", gap: 8, minWidth: 0 }
+            : {
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "flex-start",
+                gap: 14,
+                minWidth: 0,
+              }
+        }
       >
-        <View style={{ width: terminal ? "100%" : 300 }}>{sourceListSection}</View>
+        <View
+          style={
+            terminal
+              ? { width: "100%", minWidth: 0 }
+              : {
+                  flexGrow: 1,
+                  flexShrink: 1,
+                  flexBasis: 280,
+                  minWidth: 0,
+                  maxWidth: "100%",
+                }
+          }
+        >
+          {sourceListSection}
+        </View>
         {detailColumn}
       </View>
     </View>

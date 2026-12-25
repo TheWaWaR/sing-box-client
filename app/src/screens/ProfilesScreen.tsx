@@ -784,7 +784,17 @@ export function ProfilesScreen(props: { store: AppStore }) {
       title="Profiles"
       subtitle={`${store.profiles().length} configured`}
       actions={
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 6,
+            flexShrink: 1,
+            minWidth: 0,
+            maxWidth: "100%",
+          }}
+        >
           <ActionButton
             label={createFormMode() === "composed" ? "Close" : "+ New Composed"}
             variant={createFormMode() === "composed" ? "secondary" : "primary"}
@@ -803,9 +813,20 @@ export function ProfilesScreen(props: { store: AppStore }) {
       <If when={createFormMode() === "composed"}>
         <View
           class="bg-muted/40 border border-border rounded"
-          style={{ padding: 10, gap: 8, marginBottom: 8 }}
+          style={{
+            padding: terminal ? 6 : 10,
+            gap: 8,
+            marginBottom: 8,
+            minWidth: 0,
+            overflow: "hidden",
+          }}
         >
-          <Text class="text-foreground font-semibold">New Composed Profile</Text>
+          <Text
+            class="text-foreground font-semibold"
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
+            New Composed Profile
+          </Text>
           <FieldInput
             label="Profile ID"
             value={newId()}
@@ -826,7 +847,15 @@ export function ProfilesScreen(props: { store: AppStore }) {
             placeholder="Optional description"
             onChange={(v) => newNotes.set(v)}
           />
-          <View style={{ flexDirection: "row", gap: 8 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 8,
+              minWidth: 0,
+            }}
+          >
             <ActionButton
               label="Create Profile"
               variant="primary"
@@ -845,9 +874,20 @@ export function ProfilesScreen(props: { store: AppStore }) {
       <If when={createFormMode() === "passthrough"}>
         <View
           class="bg-muted/40 border border-border rounded"
-          style={{ padding: 10, gap: 8, marginBottom: 8 }}
+          style={{
+            padding: terminal ? 6 : 10,
+            gap: 8,
+            marginBottom: 8,
+            minWidth: 0,
+            overflow: "hidden",
+          }}
         >
-          <Text class="text-foreground font-semibold">Import Passthrough sing-box JSON</Text>
+          <Text
+            class="text-foreground font-semibold"
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
+            Import Passthrough sing-box JSON
+          </Text>
           <FieldInput
             label="Profile ID"
             value={importId()}
@@ -861,15 +901,25 @@ export function ProfilesScreen(props: { store: AppStore }) {
             placeholder="e.g. Imported Config"
             onChange={(v) => importName.set(v)}
           />
-          <FieldInput
-            label="sing-box JSON / JSONC"
-            value={importRawJson()}
-            placeholder='{"inbounds": [], "outbounds": []}'
-            onChange={(v) => importRawJson.set(v)}
-            multiline
-            testId="input-import-passthrough-json"
-          />
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          <View style={{ minWidth: 0, width: "100%", overflow: "hidden" }}>
+            <FieldInput
+              label="sing-box JSON / JSONC"
+              value={importRawJson()}
+              placeholder='{"inbounds": [], "outbounds": []}'
+              onChange={(v) => importRawJson.set(v)}
+              multiline
+              testId="input-import-passthrough-json"
+            />
+          </View>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 8,
+              minWidth: 0,
+            }}
+          >
             <ActionButton
               label="Import Passthrough"
               variant="primary"
@@ -897,6 +947,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
           flexDirection: terminal ? "row" : "column",
           flexWrap: terminal ? "wrap" : "nowrap",
           gap: 6,
+          minWidth: 0,
         }}
       >
         <Each of={store.profiles()} key={(p) => p.id}>
@@ -913,12 +964,28 @@ export function ProfilesScreen(props: { store: AppStore }) {
                     ? "bg-accent border border-primary rounded"
                     : "bg-card border border-border rounded"
                 }
-                style={{
-                  padding: terminal ? 6 : 10,
-                  gap: 4,
-                  cursor: "pointer",
-                  minWidth: terminal ? 150 : undefined,
-                }}
+                style={
+                  terminal
+                    ? {
+                        padding: 6,
+                        gap: 4,
+                        cursor: "pointer",
+                        flexGrow: 1,
+                        flexShrink: 1,
+                        flexBasis: 160,
+                        minWidth: 0,
+                        maxWidth: "100%",
+                        overflow: "hidden",
+                      }
+                    : {
+                        padding: 10,
+                        gap: 4,
+                        cursor: "pointer",
+                        minWidth: 0,
+                        maxWidth: "100%",
+                        overflow: "hidden",
+                      }
+                }
                 onPress={() => requestSelectProfile(p())}
                 testID={`profile-item-${p().id}`}
               >
@@ -927,10 +994,23 @@ export function ProfilesScreen(props: { store: AppStore }) {
                     flexDirection: "row",
                     justifyContent: "space-between",
                     alignItems: "center",
+                    flexWrap: "wrap",
                     gap: 6,
+                    minWidth: 0,
                   }}
                 >
-                  <Text class="text-foreground font-semibold">{p().name}</Text>
+                  <Text
+                    class="text-foreground font-semibold"
+                    style={{
+                      flexGrow: 1,
+                      flexShrink: 1,
+                      flexBasis: 110,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
+                    {p().name}
+                  </Text>
                   <StatusBadge
                     label={p().mode === "composed" ? "Composed" : "Passthrough"}
                     tone={p().mode === "composed" ? "accent" : "muted"}
@@ -942,9 +1022,18 @@ export function ProfilesScreen(props: { store: AppStore }) {
                     alignItems: "center",
                     flexWrap: "wrap",
                     gap: 6,
+                    minWidth: 0,
                   }}
                 >
-                  <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                  <Text
+                    class="text-muted-foreground"
+                    style={{
+                      fontSize: 12,
+                      flexShrink: 1,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
                     {p().id}
                   </Text>
                   <If when={isSelected() && isDirty()}>
@@ -966,21 +1055,58 @@ export function ProfilesScreen(props: { store: AppStore }) {
   );
 
   const editorAndCompileArea = (
-    <View style={{ flex: 1, gap: terminal ? 8 : 12 }}>
+    <View
+      style={
+        terminal
+          ? { width: "100%", minWidth: 0, gap: 8 }
+          : {
+              flexGrow: 999,
+              flexShrink: 1,
+              flexBasis: 380,
+              minWidth: 0,
+              maxWidth: "100%",
+              gap: 12,
+            }
+      }
+    >
       <If when={pendingSwitch()}>
         {(pending) => (
           <View
             testID="profile-unsaved-confirm"
             class="bg-card border border-primary rounded"
-            style={{ padding: 10, gap: 8 }}
+            style={{
+              padding: terminal ? 6 : 10,
+              gap: 8,
+              minWidth: 0,
+              overflow: "hidden",
+            }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 6,
+                minWidth: 0,
+              }}
+            >
               <StatusBadge label="Unsaved Changes" tone="warn" />
-              <Text class="text-foreground font-semibold">
+              <Text
+                class="text-foreground font-semibold"
+                style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+              >
                 {`Profile "${selectedId()}" has unsaved edits. Save before switching?`}
               </Text>
             </View>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+              }}
+            >
               <ActionButton
                 label="Save & Switch"
                 variant="primary"
@@ -1013,9 +1139,18 @@ export function ProfilesScreen(props: { store: AppStore }) {
         {(err) => (
           <View
             class="bg-destructive/15 border border-destructive rounded"
-            style={{ padding: 10 }}
+            style={{
+              padding: terminal ? 6 : 10,
+              minWidth: 0,
+              overflow: "hidden",
+            }}
           >
-            <Text class="text-destructive">{err()}</Text>
+            <Text
+              class="text-destructive"
+              style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+            >
+              {err()}
+            </Text>
           </View>
         )}
       </If>
@@ -1027,7 +1162,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
         }
       >
         {(prof) => (
-          <View style={{ gap: terminal ? 8 : 12 }}>
+          <View style={{ gap: terminal ? 8 : 12, minWidth: 0 }}>
             <SectionCard
               title={`Edit Profile: ${prof().id}`}
               subtitle={
@@ -1036,7 +1171,17 @@ export function ProfilesScreen(props: { store: AppStore }) {
                   : "Passthrough native sing-box JSON with optional overlay Modules"
               }
               actions={
-                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    gap: 6,
+                    flexShrink: 1,
+                    minWidth: 0,
+                    maxWidth: "100%",
+                  }}
+                >
                   <If when={isDirty()}>
                     <StatusBadge label="Unsaved Changes" tone="warn" testId="badge-profile-dirty" />
                   </If>
@@ -1077,14 +1222,32 @@ export function ProfilesScreen(props: { store: AppStore }) {
                 </View>
               }
             >
-              <View style={{ gap: 10 }}>
+              <View style={{ gap: 10, minWidth: 0 }}>
                 <View
-                  style={{
-                    flexDirection: terminal ? "column" : "row",
-                    gap: 10,
-                  }}
+                  style={
+                    terminal
+                      ? { flexDirection: "column", gap: 10, minWidth: 0 }
+                      : {
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          gap: 10,
+                          minWidth: 0,
+                        }
+                  }
                 >
-                  <View style={{ flex: 1 }}>
+                  <View
+                    style={
+                      terminal
+                        ? { width: "100%", minWidth: 0 }
+                        : {
+                            flexGrow: 1,
+                            flexShrink: 1,
+                            flexBasis: 180,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }
+                    }
+                  >
                     <FieldInput
                       label="Name"
                       value={draftName()}
@@ -1092,7 +1255,19 @@ export function ProfilesScreen(props: { store: AppStore }) {
                       testId="input-profile-name"
                     />
                   </View>
-                  <View style={{ flex: 1 }}>
+                  <View
+                    style={
+                      terminal
+                        ? { width: "100%", minWidth: 0 }
+                        : {
+                            flexGrow: 1,
+                            flexShrink: 1,
+                            flexBasis: 180,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }
+                    }
+                  >
                     <FieldInput
                       label="Notes"
                       value={draftNotes()}
@@ -1103,12 +1278,22 @@ export function ProfilesScreen(props: { store: AppStore }) {
                 </View>
 
                 <If when={draftMode() === "composed"}>
-                  <View style={{ gap: 10 }}>
-                    <View style={{ gap: 6 }}>
-                      <Text class="text-foreground font-semibold">
+                  <View style={{ gap: 10, minWidth: 0 }}>
+                    <View style={{ gap: 6, minWidth: 0 }}>
+                      <Text
+                        class="text-foreground font-semibold"
+                        style={{ flexShrink: 1, minWidth: 0 }}
+                      >
                         Attached Sources ({draftSources().length})
                       </Text>
-                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          gap: 6,
+                          minWidth: 0,
+                        }}
+                      >
                         <Each of={store.sources()} key={(s) => s.source.id}>
                           {(s) => {
                             const id = () => s().source.id;
@@ -1126,15 +1311,21 @@ export function ProfilesScreen(props: { store: AppStore }) {
                           }}
                         </Each>
                         <If when={store.sources().length === 0}>
-                          <Text class="text-muted-foreground">
+                          <Text
+                            class="text-muted-foreground"
+                            style={{ flexShrink: 1, minWidth: 0 }}
+                          >
                             No Sources configured yet. Add one in the Sources screen.
                           </Text>
                         </If>
                       </View>
                     </View>
 
-                    <View style={{ gap: 8 }}>
-                      <Text class="text-foreground font-semibold">
+                    <View style={{ gap: 8, minWidth: 0 }}>
+                      <Text
+                        class="text-foreground font-semibold"
+                        style={{ flexShrink: 1, minWidth: 0 }}
+                      >
                         Attached Modules ({draftModules().length})
                       </Text>
                       <Each of={MODULE_KINDS} key={(k) => k}>
@@ -1144,15 +1335,27 @@ export function ProfilesScreen(props: { store: AppStore }) {
                           return (
                             <View
                               class="border border-border rounded"
-                              style={{ padding: 8, gap: 6 }}
+                              style={{
+                                padding: terminal ? 6 : 8,
+                                gap: 6,
+                                minWidth: 0,
+                                overflow: "hidden",
+                              }}
                             >
                               <Text
                                 class="text-muted-foreground font-semibold"
-                                style={{ fontSize: 12 }}
+                                style={{ fontSize: 12, flexShrink: 1, minWidth: 0 }}
                               >
                                 {KIND_LABELS[kind()]} ({modsOfKind().length})
                               </Text>
-                              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  flexWrap: "wrap",
+                                  gap: 6,
+                                  minWidth: 0,
+                                }}
+                              >
                                 <Each of={modsOfKind()} key={(m) => `${m.kind}/${m.id}`}>
                                   {(m) => (
                                     <ChipButton
@@ -1164,7 +1367,10 @@ export function ProfilesScreen(props: { store: AppStore }) {
                                   )}
                                 </Each>
                                 <If when={modsOfKind().length === 0}>
-                                  <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                                  <Text
+                                    class="text-muted-foreground"
+                                    style={{ fontSize: 12, flexShrink: 1, minWidth: 0 }}
+                                  >
                                     None available
                                   </Text>
                                 </If>
@@ -1178,9 +1384,12 @@ export function ProfilesScreen(props: { store: AppStore }) {
                 </If>
 
                 <If when={draftMode() === "passthrough"}>
-                  <View style={{ gap: 10 }}>
-                    <View style={{ gap: 8 }}>
-                      <Text class="text-foreground font-semibold">
+                  <View style={{ gap: 10, minWidth: 0 }}>
+                    <View style={{ gap: 8, minWidth: 0 }}>
+                      <Text
+                        class="text-foreground font-semibold"
+                        style={{ flexShrink: 1, minWidth: 0 }}
+                      >
                         Overlay Modules ({draftOverlayModules().length})
                       </Text>
                       <Each of={MODULE_KINDS} key={(k) => k}>
@@ -1191,15 +1400,27 @@ export function ProfilesScreen(props: { store: AppStore }) {
                             <If when={modsOfKind().length > 0}>
                               <View
                                 class="border border-border rounded"
-                                style={{ padding: 8, gap: 6 }}
+                                style={{
+                                  padding: terminal ? 6 : 8,
+                                  gap: 6,
+                                  minWidth: 0,
+                                  overflow: "hidden",
+                                }}
                               >
                                 <Text
                                   class="text-muted-foreground font-semibold"
-                                  style={{ fontSize: 12 }}
+                                  style={{ fontSize: 12, flexShrink: 1, minWidth: 0 }}
                                 >
                                   {KIND_LABELS[kind()]}
                                 </Text>
-                                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                                <View
+                                  style={{
+                                    flexDirection: "row",
+                                    flexWrap: "wrap",
+                                    gap: 6,
+                                    minWidth: 0,
+                                  }}
+                                >
                                   <Each of={modsOfKind()} key={(m) => `${m.kind}/${m.id}`}>
                                     {(m) => (
                                       <ChipButton
@@ -1221,13 +1442,15 @@ export function ProfilesScreen(props: { store: AppStore }) {
                       </Each>
                     </View>
 
-                    <FieldInput
-                      label="Base sing-box JSON"
-                      value={draftPassthroughJson()}
-                      onChange={updateDraftPassthroughJson}
-                      multiline
-                      testId="input-passthrough-json"
-                    />
+                    <View style={{ minWidth: 0, width: "100%", overflow: "hidden" }}>
+                      <FieldInput
+                        label="Base sing-box JSON"
+                        value={draftPassthroughJson()}
+                        onChange={updateDraftPassthroughJson}
+                        multiline
+                        testId="input-passthrough-json"
+                      />
+                    </View>
                   </View>
                 </If>
               </View>
@@ -1237,7 +1460,17 @@ export function ProfilesScreen(props: { store: AppStore }) {
               title="Compile, Diff & Verify"
               subtitle="Deterministic Compiled Config generation, sing-box check, and Source Map error attribution"
               actions={
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    gap: 6,
+                    flexShrink: 1,
+                    minWidth: 0,
+                    maxWidth: "100%",
+                  }}
+                >
                   <ActionButton
                     label="Compile Preview"
                     variant="primary"
@@ -1279,7 +1512,10 @@ export function ProfilesScreen(props: { store: AppStore }) {
               <If
                 when={compileResult()}
                 else={
-                  <Text class="text-muted-foreground">
+                  <Text
+                    class="text-muted-foreground"
+                    style={{ flexShrink: 1, minWidth: 0 }}
+                  >
                     {isDirty()
                       ? 'Draft modified — press "Compile Preview" or "Run sing-box check" to evaluate your current unsaved draft, or "Apply & Start / Reload" to save and run.'
                       : 'Press "Compile Preview" to generate the deterministic Compiled Config, inspect Source Map diagnostics, or diff against the previous build.'}
@@ -1287,13 +1523,14 @@ export function ProfilesScreen(props: { store: AppStore }) {
                 }
               >
                 {(res) => (
-                  <View style={{ gap: 10 }}>
+                  <View style={{ gap: 10, minWidth: 0 }}>
                     <View
                       style={{
                         flexDirection: "row",
                         flexWrap: "wrap",
                         alignItems: "center",
                         gap: 8,
+                        minWidth: 0,
                       }}
                     >
                       <If when={isDirty()}>
@@ -1321,7 +1558,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
                       </If>
                     </View>
 
-                    <View style={{ gap: 4 }}>
+                    <View style={{ gap: 4, minWidth: 0, overflow: "hidden" }}>
                       <KeyValueRow label="SHA-256" value={res().sha256} mono />
                       <KeyValueRow
                         label="Compiled Path"
@@ -1347,7 +1584,12 @@ export function ProfilesScreen(props: { store: AppStore }) {
                               ? "bg-muted/30 border border-border rounded"
                               : "bg-destructive/10 border border-destructive rounded"
                           }
-                          style={{ padding: 10, gap: 6 }}
+                          style={{
+                            padding: terminal ? 6 : 10,
+                            gap: 6,
+                            minWidth: 0,
+                            overflow: "hidden",
+                          }}
                         >
                           <View
                             style={{
@@ -1355,13 +1597,22 @@ export function ProfilesScreen(props: { store: AppStore }) {
                               flexWrap: "wrap",
                               alignItems: "center",
                               gap: 8,
+                              minWidth: 0,
                             }}
                           >
                             <StatusBadge
                               label={chk().ok ? "Verified" : "Validation Error"}
                               tone={chk().ok ? "ok" : "error"}
                             />
-                            <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                            <Text
+                              class="text-muted-foreground"
+                              style={{
+                                fontSize: 12,
+                                flexShrink: 1,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                              }}
+                            >
                               {chk().usedDaemon
                                 ? "Checked via local Daemon"
                                 : `Checked via local binary${chk().binaryVersion ? ` (${chk().binaryVersion})` : ""}`}
@@ -1373,14 +1624,19 @@ export function ProfilesScreen(props: { store: AppStore }) {
                               <View
                                 class="bg-card border border-destructive rounded"
                                 style={{
-                                  padding: 8,
+                                  padding: terminal ? 6 : 8,
                                   flexDirection: "row",
                                   flexWrap: "wrap",
                                   alignItems: "center",
                                   gap: 8,
+                                  minWidth: 0,
+                                  overflow: "hidden",
                                 }}
                               >
-                                <Text class="text-foreground font-semibold">
+                                <Text
+                                  class="text-foreground font-semibold"
+                                  style={{ flexShrink: 1, minWidth: 0 }}
+                                >
                                   Attributed Source Map Origin:
                                 </Text>
                                 <StatusBadge
@@ -1396,24 +1652,41 @@ export function ProfilesScreen(props: { store: AppStore }) {
                           </If>
 
                           <If when={!chk().ok && (chk().errorSummary || chk().stderr)}>
-                            <Text
-                              class="text-destructive"
-                              style={{ fontFamily: "monospace", fontSize: 12 }}
-                            >
-                              {chk().errorSummary || chk().stderr}
-                            </Text>
+                            <View style={{ minWidth: 0, width: "100%", overflow: "hidden" }}>
+                              <Text
+                                class="text-destructive"
+                                style={{
+                                  fontFamily: "monospace",
+                                  fontSize: 12,
+                                  flexShrink: 1,
+                                  minWidth: 0,
+                                  maxWidth: "100%",
+                                }}
+                              >
+                                {chk().errorSummary || chk().stderr}
+                              </Text>
+                            </View>
                           </If>
 
                           <If when={deprecatedIssues().length > 0}>
-                            <View style={{ gap: 4 }}>
-                              <Text class="text-foreground font-semibold" style={{ fontSize: 12 }}>
+                            <View style={{ gap: 4, minWidth: 0, overflow: "hidden" }}>
+                              <Text
+                                class="text-foreground font-semibold"
+                                style={{ fontSize: 12, flexShrink: 1, minWidth: 0 }}
+                              >
                                 Tier 3 Deprecation Guardrails ({deprecatedIssues().length})
                               </Text>
                               <Each of={deprecatedIssues()} key="index">
                                 {(issue) => (
                                   <Text
                                     class="text-destructive"
-                                    style={{ fontFamily: "monospace", fontSize: 12 }}
+                                    style={{
+                                      fontFamily: "monospace",
+                                      fontSize: 12,
+                                      flexShrink: 1,
+                                      minWidth: 0,
+                                      maxWidth: "100%",
+                                    }}
                                   >
                                     {`${issue().pointer}: ${issue().message}`}
                                   </Text>
@@ -1426,15 +1699,23 @@ export function ProfilesScreen(props: { store: AppStore }) {
                     </If>
 
                     <If when={compiledDiagnostics().length > 0}>
-                      <View style={{ gap: 6 }}>
-                        <Text class="text-foreground font-semibold">
+                      <View style={{ gap: 6, minWidth: 0 }}>
+                        <Text
+                          class="text-foreground font-semibold"
+                          style={{ flexShrink: 1, minWidth: 0 }}
+                        >
                           Compile Diagnostics ({compiledDiagnostics().length})
                         </Text>
                         <Each of={compiledDiagnostics()} key="index">
                           {(diag) => (
                             <View
                               class="border border-border rounded bg-card"
-                              style={{ padding: 8, gap: 4 }}
+                              style={{
+                                padding: terminal ? 6 : 8,
+                                gap: 4,
+                                minWidth: 0,
+                                overflow: "hidden",
+                              }}
                             >
                               <View
                                 style={{
@@ -1442,6 +1723,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
                                   flexWrap: "wrap",
                                   alignItems: "center",
                                   gap: 6,
+                                  minWidth: 0,
                                 }}
                               >
                                 <StatusBadge
@@ -1464,14 +1746,28 @@ export function ProfilesScreen(props: { store: AppStore }) {
                                   {(ptr) => (
                                     <Text
                                       class="text-muted-foreground"
-                                      style={{ fontFamily: "monospace", fontSize: 12 }}
+                                      style={{
+                                        fontFamily: "monospace",
+                                        fontSize: 12,
+                                        flexShrink: 1,
+                                        minWidth: 0,
+                                        maxWidth: "100%",
+                                      }}
                                     >
                                       {ptr()}
                                     </Text>
                                   )}
                                 </If>
                               </View>
-                              <Text class="text-foreground" style={{ fontSize: 13 }}>
+                              <Text
+                                class="text-foreground"
+                                style={{
+                                  fontSize: 13,
+                                  flexShrink: 1,
+                                  minWidth: 0,
+                                  maxWidth: "100%",
+                                }}
+                              >
                                 {diag().message}
                               </Text>
                             </View>
@@ -1487,9 +1783,21 @@ export function ProfilesScreen(props: { store: AppStore }) {
                         justifyContent: "space-between",
                         alignItems: "center",
                         gap: 8,
+                        minWidth: 0,
+                        maxWidth: "100%",
                       }}
                     >
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: 6,
+                          flexShrink: 1,
+                          minWidth: 0,
+                          maxWidth: "100%",
+                        }}
+                      >
                         <ChipButton
                           label="Compiled JSON"
                           active={previewTab() === "json"}
@@ -1507,7 +1815,17 @@ export function ProfilesScreen(props: { store: AppStore }) {
                           tone="muted"
                         />
                       </View>
-                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: 6,
+                          flexShrink: 1,
+                          minWidth: 0,
+                          maxWidth: "100%",
+                        }}
+                      >
                         <ActionButton
                           label="Copy Redacted JSON"
                           variant="secondary"
@@ -1528,7 +1846,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
                     </View>
 
                     <If when={previewTab() === "json"}>
-                      <View style={{ gap: 6 }}>
+                      <View style={{ gap: 6, minWidth: 0 }}>
                         <If when={allJsonLines().length > 40 || jsonSearchQuery().length > 0}>
                           <FieldInput
                             label="Filter Compiled Lines"
@@ -1550,15 +1868,35 @@ export function ProfilesScreen(props: { store: AppStore }) {
                               justifyContent: "space-between",
                               alignItems: "center",
                               gap: 6,
+                              minWidth: 0,
+                              maxWidth: "100%",
                             }}
                           >
-                            <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                            <Text
+                              class="text-muted-foreground"
+                              style={{
+                                fontSize: 12,
+                                flexShrink: 1,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                              }}
+                            >
                               {`Showing lines ${clampedJsonWindowStart() + 1}–${Math.min(
                                 clampedJsonWindowStart() + previewWindowSize,
                                 filteredJsonLines().length,
                               )} of ${filteredJsonLines().length}`}
                             </Text>
-                            <View style={{ flexDirection: "row", gap: 4 }}>
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                flexWrap: "wrap",
+                                alignItems: "center",
+                                gap: 4,
+                                flexShrink: 1,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                              }}
+                            >
                               <ActionButton
                                 label="Top"
                                 variant="ghost"
@@ -1610,25 +1948,64 @@ export function ProfilesScreen(props: { store: AppStore }) {
 
                         <Scroll
                           class="bg-muted/30 border border-border rounded"
-                          style={{ maxHeight: terminal ? 220 : 360, padding: terminal ? 4 : 8 }}
+                          style={{
+                            maxHeight: terminal ? 220 : 360,
+                            minWidth: 0,
+                            width: "100%",
+                            overflow: "hidden",
+                          }}
+                          contentStyle={{
+                            padding: terminal ? 4 : 8,
+                            minWidth: 0,
+                          }}
                         >
                           <If
                             when={visibleJsonLines().length > 0}
                             else={
-                              <Text class="text-muted-foreground">
+                              <Text
+                                class="text-muted-foreground"
+                                style={{ flexShrink: 1, minWidth: 0 }}
+                              >
                                 No lines match the current filter.
                               </Text>
                             }
                           >
-                            <View style={{ gap: 1 }}>
+                            <View style={{ gap: 1, minWidth: 0, width: "100%", overflow: "hidden" }}>
                               <Each of={visibleJsonLines()} key={(line) => line.lineNumber}>
                                 {(line) => (
-                                  <Text
-                                    class="text-foreground"
-                                    style={{ fontFamily: "monospace", fontSize: 12 }}
+                                  <View
+                                    style={{
+                                      flexDirection: "row",
+                                      alignItems: "flex-start",
+                                      minWidth: 0,
+                                      width: "100%",
+                                      overflow: "hidden",
+                                    }}
                                   >
-                                    {`${String(line().lineNumber).padStart(4, " ")} │ ${line().text}`}
-                                  </Text>
+                                    <Text
+                                      class="text-muted-foreground"
+                                      style={{
+                                        fontFamily: "monospace",
+                                        fontSize: 12,
+                                        flexShrink: 1,
+                                        minWidth: 0,
+                                      }}
+                                    >
+                                      {`${String(line().lineNumber).padStart(4, " ")} │ `}
+                                    </Text>
+                                    <Text
+                                      class="text-foreground"
+                                      style={{
+                                        fontFamily: "monospace",
+                                        fontSize: 12,
+                                        flex: 1,
+                                        flexShrink: 1,
+                                        minWidth: 0,
+                                      }}
+                                    >
+                                      {line().text}
+                                    </Text>
+                                  </View>
                                 )}
                               </Each>
                             </View>
@@ -1641,7 +2018,10 @@ export function ProfilesScreen(props: { store: AppStore }) {
                       <If
                         when={Boolean(res().previousJson)}
                         else={
-                          <Text class="text-muted-foreground">
+                          <Text
+                            class="text-muted-foreground"
+                            style={{ flexShrink: 1, minWidth: 0 }}
+                          >
                             No previous Compiled Config on disk for diffing.
                           </Text>
                         }
@@ -1649,12 +2029,15 @@ export function ProfilesScreen(props: { store: AppStore }) {
                         <If
                           when={diffLines().length > 0}
                           else={
-                            <Text class="text-muted-foreground">
+                            <Text
+                              class="text-muted-foreground"
+                              style={{ flexShrink: 1, minWidth: 0 }}
+                            >
                               Compiled Config is byte-identical to the previous build.
                             </Text>
                           }
                         >
-                          <View style={{ gap: 6 }}>
+                          <View style={{ gap: 6, minWidth: 0 }}>
                             <If when={diffLines().length > previewWindowSize}>
                               <View
                                 style={{
@@ -1663,15 +2046,35 @@ export function ProfilesScreen(props: { store: AppStore }) {
                                   justifyContent: "space-between",
                                   alignItems: "center",
                                   gap: 6,
+                                  minWidth: 0,
+                                  maxWidth: "100%",
                                 }}
                               >
-                                <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                                <Text
+                                  class="text-muted-foreground"
+                                  style={{
+                                    fontSize: 12,
+                                    flexShrink: 1,
+                                    minWidth: 0,
+                                    maxWidth: "100%",
+                                  }}
+                                >
                                   {`Showing diff rows ${clampedDiffWindowStart() + 1}–${Math.min(
                                     clampedDiffWindowStart() + previewWindowSize,
                                     diffLines().length,
                                   )} of ${diffLines().length}`}
                                 </Text>
-                                <View style={{ flexDirection: "row", gap: 4 }}>
+                                <View
+                                  style={{
+                                    flexDirection: "row",
+                                    flexWrap: "wrap",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    flexShrink: 1,
+                                    minWidth: 0,
+                                    maxWidth: "100%",
+                                  }}
+                                >
                                   <ActionButton
                                     label="Top"
                                     variant="ghost"
@@ -1725,10 +2128,23 @@ export function ProfilesScreen(props: { store: AppStore }) {
                               class="bg-muted/30 border border-border rounded"
                               style={{
                                 maxHeight: terminal ? 220 : 360,
+                                minWidth: 0,
+                                width: "100%",
+                                overflow: "hidden",
+                              }}
+                              contentStyle={{
                                 padding: terminal ? 4 : 8,
+                                minWidth: 0,
                               }}
                             >
-                              <View style={{ gap: 2 }}>
+                              <View
+                                style={{
+                                  gap: 2,
+                                  minWidth: 0,
+                                  width: "100%",
+                                  overflow: "hidden",
+                                }}
+                              >
                                 <Each of={visibleDiffLines()} key="index">
                                   {(line) => {
                                     const prefix = () => {
@@ -1746,16 +2162,41 @@ export function ProfilesScreen(props: { store: AppStore }) {
                                       return undefined;
                                     };
                                     return (
-                                      <Text
-                                        class={color() ? undefined : "text-foreground"}
+                                      <View
                                         style={{
-                                          fontFamily: "monospace",
-                                          fontSize: 12,
-                                          color: color(),
+                                          flexDirection: "row",
+                                          alignItems: "flex-start",
+                                          minWidth: 0,
+                                          width: "100%",
+                                          overflow: "hidden",
                                         }}
                                       >
-                                        {`${prefix()}${line().text}`}
-                                      </Text>
+                                        <Text
+                                          class={color() ? undefined : "text-muted-foreground"}
+                                          style={{
+                                            fontFamily: "monospace",
+                                            fontSize: 12,
+                                            color: color(),
+                                            flexShrink: 1,
+                                            minWidth: 0,
+                                          }}
+                                        >
+                                          {prefix()}
+                                        </Text>
+                                        <Text
+                                          class={color() ? undefined : "text-foreground"}
+                                          style={{
+                                            fontFamily: "monospace",
+                                            fontSize: 12,
+                                            color: color(),
+                                            flex: 1,
+                                            flexShrink: 1,
+                                            minWidth: 0,
+                                          }}
+                                        >
+                                          {line().text}
+                                        </Text>
+                                      </View>
                                     );
                                   }}
                                 </Each>
@@ -1776,15 +2217,35 @@ export function ProfilesScreen(props: { store: AppStore }) {
   );
 
   return (
-    <View style={{ gap: terminal ? 8 : 14 }}>
+    <View style={{ gap: terminal ? 8 : 14, minWidth: 0 }}>
       <View
-        style={{
-          flexDirection: terminal ? "column" : "row",
-          alignItems: "stretch",
-          gap: terminal ? 8 : 14,
-        }}
+        style={
+          terminal
+            ? { flexDirection: "column", gap: 8, minWidth: 0 }
+            : {
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "flex-start",
+                gap: 14,
+                minWidth: 0,
+              }
+        }
       >
-        <View style={{ width: terminal ? "100%" : 280 }}>{profileListSection}</View>
+        <View
+          style={
+            terminal
+              ? { width: "100%", minWidth: 0 }
+              : {
+                  flexGrow: 1,
+                  flexShrink: 1,
+                  flexBasis: 270,
+                  minWidth: 0,
+                  maxWidth: "100%",
+                }
+          }
+        >
+          {profileListSection}
+        </View>
         {editorAndCompileArea}
       </View>
     </View>

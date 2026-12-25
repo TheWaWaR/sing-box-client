@@ -369,10 +369,24 @@ export function ToolsScreen(props: { store: AppStore }) {
     }
   }
 
+  const formFieldStyle = (basis = 180) =>
+    isTerminal()
+      ? ({ width: "100%", minWidth: 0 } as const)
+      : ({
+          flexGrow: 1,
+          flexShrink: 1,
+          flexBasis: basis,
+          minWidth: 0,
+          maxWidth: "100%",
+        } as const);
+
   return (
-    <View class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}>
+    <View
+      class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}
+      style={{ minWidth: 0 }}
+    >
       {/* Sub-navigation Tabs */}
-      <View class="flex-row flex-wrap gap-1.5">
+      <View class="flex-row flex-wrap gap-1.5" style={{ minWidth: 0 }}>
         <ChipButton
           label="Diagnostics"
           active={activeTab() === "diagnostics"}
@@ -401,7 +415,10 @@ export function ToolsScreen(props: { store: AppStore }) {
 
       {/* Panel 1: Diagnostics */}
       <If when={activeTab() === "diagnostics"}>
-        <View class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}>
+        <View
+          class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}
+          style={{ minWidth: 0 }}
+        >
           <SectionCard
             title="STUN NAT Diagnostic"
             subtitle="Probe external address, latency, and NAT mapping/filtering behavior"
@@ -417,8 +434,11 @@ export function ToolsScreen(props: { store: AppStore }) {
               />
             }
           >
-            <View class={isTerminal() ? "flex-col gap-1.5" : "flex-row flex-wrap gap-2"}>
-              <View class={isTerminal() ? "w-full" : "flex-1 min-w-[200px]"}>
+            <View
+              class={isTerminal() ? "flex-col gap-1.5" : "flex-row flex-wrap gap-2"}
+              style={{ minWidth: 0 }}
+            >
+              <View style={formFieldStyle(200)}>
                 <FieldInput
                   label="STUN Server"
                   value={stunServer()}
@@ -427,7 +447,7 @@ export function ToolsScreen(props: { store: AppStore }) {
                   testId="tools-stun-server"
                 />
               </View>
-              <View class={isTerminal() ? "w-full" : "flex-1 min-w-[180px]"}>
+              <View style={formFieldStyle(180)}>
                 <FieldInput
                   label="Outbound Tag"
                   value={stunOutbound()}
@@ -439,8 +459,22 @@ export function ToolsScreen(props: { store: AppStore }) {
             </View>
 
             <If when={stunProgress() !== null}>
-              <View class="flex-col gap-1 rounded border border-border bg-muted/30 p-2.5">
-                <View class="flex-row items-center gap-2">
+              <View
+                class={
+                  isTerminal()
+                    ? "flex-col gap-1 rounded border border-border bg-muted/30"
+                    : "flex-col gap-1 rounded border border-border bg-muted/30 p-2.5"
+                }
+                style={{
+                  minWidth: 0,
+                  overflow: "hidden",
+                  ...(isTerminal() ? { padding: 6 } : {}),
+                }}
+              >
+                <View
+                  class="flex-row flex-wrap items-center gap-2"
+                  style={{ minWidth: 0 }}
+                >
                   <StatusBadge
                     label={stunProgress()?.phase || (stunRunning() ? "running" : "done")}
                     tone={
@@ -479,7 +513,12 @@ export function ToolsScreen(props: { store: AppStore }) {
             </If>
 
             <If when={stunError() !== null}>
-              <Text class="text-xs text-destructive">{stunError() ?? ""}</Text>
+              <Text
+                class="text-xs text-destructive"
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
+                {stunError() ?? ""}
+              </Text>
             </If>
           </SectionCard>
 
@@ -498,8 +537,11 @@ export function ToolsScreen(props: { store: AppStore }) {
               />
             }
           >
-            <View class={isTerminal() ? "flex-col gap-1.5" : "flex-row flex-wrap gap-2"}>
-              <View class={isTerminal() ? "w-full" : "flex-1 min-w-[220px]"}>
+            <View
+              class={isTerminal() ? "flex-col gap-1.5" : "flex-row flex-wrap gap-2"}
+              style={{ minWidth: 0 }}
+            >
+              <View style={formFieldStyle(220)}>
                 <FieldInput
                   label="Config URL"
                   value={nqConfigUrl()}
@@ -508,7 +550,7 @@ export function ToolsScreen(props: { store: AppStore }) {
                   testId="tools-nq-url"
                 />
               </View>
-              <View class={isTerminal() ? "w-full" : "flex-1 min-w-[180px]"}>
+              <View style={formFieldStyle(180)}>
                 <FieldInput
                   label="Outbound Tag"
                   value={nqOutbound()}
@@ -519,16 +561,32 @@ export function ToolsScreen(props: { store: AppStore }) {
               </View>
             </View>
 
-            <FieldSwitch
-              label="Use HTTP/3"
-              checked={nqHttp3()}
-              description="Run responsiveness probes over QUIC / HTTP/3"
-              onChange={(checked) => nqHttp3.set(checked)}
-            />
+            <View style={{ minWidth: 0 }}>
+              <FieldSwitch
+                label="Use HTTP/3"
+                checked={nqHttp3()}
+                description="Run responsiveness probes over QUIC / HTTP/3"
+                onChange={(checked) => nqHttp3.set(checked)}
+              />
+            </View>
 
             <If when={nqProgress() !== null}>
-              <View class="flex-col gap-1 rounded border border-border bg-muted/30 p-2.5">
-                <View class="flex-row items-center gap-2">
+              <View
+                class={
+                  isTerminal()
+                    ? "flex-col gap-1 rounded border border-border bg-muted/30"
+                    : "flex-col gap-1 rounded border border-border bg-muted/30 p-2.5"
+                }
+                style={{
+                  minWidth: 0,
+                  overflow: "hidden",
+                  ...(isTerminal() ? { padding: 6 } : {}),
+                }}
+              >
+                <View
+                  class="flex-row flex-wrap items-center gap-2"
+                  style={{ minWidth: 0 }}
+                >
                   <StatusBadge
                     label={nqProgress()?.phase || (nqRunning() ? "running" : "done")}
                     tone={
@@ -573,7 +631,12 @@ export function ToolsScreen(props: { store: AppStore }) {
             </If>
 
             <If when={nqError() !== null}>
-              <Text class="text-xs text-destructive">{nqError() ?? ""}</Text>
+              <Text
+                class="text-xs text-destructive"
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
+                {nqError() ?? ""}
+              </Text>
             </If>
           </SectionCard>
         </View>
@@ -581,7 +644,10 @@ export function ToolsScreen(props: { store: AppStore }) {
 
       {/* Panel 2: Tailscale & VPN */}
       <If when={activeTab() === "vpn"}>
-        <View class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}>
+        <View
+          class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}
+          style={{ minWidth: 0 }}
+        >
           <SectionCard
             title="Tailscale Endpoints"
             subtitle={`${store.tailscaleEndpoints().length} active endpoint(s)`}
@@ -589,13 +655,33 @@ export function ToolsScreen(props: { store: AppStore }) {
             <If
               when={store.tailscaleEndpoints().length === 0}
               else={
-                <View class="flex-col gap-3">
+                <View class="flex-col gap-3" style={{ minWidth: 0 }}>
                   <Each of={store.tailscaleEndpoints()} key={(ep) => ep.endpointTag}>
                     {(ep) => (
-                      <View class="flex-col gap-2 rounded border border-border bg-muted/25 p-2.5">
-                        <View class="flex-row flex-wrap items-center justify-between gap-2">
-                          <View class="flex-row flex-wrap items-center gap-1.5">
-                            <Text class="text-sm font-semibold text-foreground">
+                      <View
+                        class={
+                          isTerminal()
+                            ? "flex-col gap-2 rounded border border-border bg-muted/25"
+                            : "flex-col gap-2 rounded border border-border bg-muted/25 p-2.5"
+                        }
+                        style={{
+                          minWidth: 0,
+                          overflow: "hidden",
+                          ...(isTerminal() ? { padding: 6 } : {}),
+                        }}
+                      >
+                        <View
+                          class="flex-row flex-wrap items-center justify-between gap-2"
+                          style={{ minWidth: 0 }}
+                        >
+                          <View
+                            class="flex-row flex-wrap items-center gap-1.5"
+                            style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                          >
+                            <Text
+                              class="text-sm font-semibold text-foreground"
+                              style={{ flexShrink: 1, minWidth: 0 }}
+                            >
                               {ep().endpointTag}
                             </Text>
                             <StatusBadge
@@ -604,7 +690,10 @@ export function ToolsScreen(props: { store: AppStore }) {
                             />
                           </View>
 
-                          <View class="flex-row flex-wrap items-center gap-1.5">
+                          <View
+                            class="flex-row flex-wrap items-center gap-1.5"
+                            style={{ minWidth: 0, maxWidth: "100%", flexShrink: 1 }}
+                          >
                             <If when={Boolean(ep().exitNodeStableId)}>
                               <ActionButton
                                 label="Clear Exit Node"
@@ -634,7 +723,7 @@ export function ToolsScreen(props: { store: AppStore }) {
                           </View>
                         </View>
 
-                        <View class="flex-col gap-0.5">
+                        <View class="flex-col gap-0.5" style={{ minWidth: 0 }}>
                           <If when={ep().stateText.length > 0}>
                             <KeyValueRow label="Status" value={ep().stateText} />
                           </If>
@@ -651,10 +740,28 @@ export function ToolsScreen(props: { store: AppStore }) {
                         </View>
 
                         <If when={ep().authUrl.length > 0}>
-                          <View class="flex-row flex-wrap items-center justify-between gap-2 rounded border border-border bg-background/60 px-2 py-1.5">
+                          <View
+                            class={
+                              isTerminal()
+                                ? "flex-row flex-wrap items-center justify-between gap-2 rounded border border-border bg-background/60"
+                                : "flex-row flex-wrap items-center justify-between gap-2 rounded border border-border bg-background/60 px-2 py-1.5"
+                            }
+                            style={{
+                              minWidth: 0,
+                              overflow: "hidden",
+                              ...(isTerminal() ? { padding: 6 } : {}),
+                            }}
+                          >
                             <Text
-                              class="flex-1 text-xs text-foreground"
-                              style={{ fontFamily: "monospace" }}
+                              class="text-xs text-foreground"
+                              style={{
+                                flexGrow: 1,
+                                flexShrink: 1,
+                                flexBasis: 180,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                                fontFamily: "monospace",
+                              }}
                             >
                               {ep().authUrl}
                             </Text>
@@ -670,8 +777,11 @@ export function ToolsScreen(props: { store: AppStore }) {
                         </If>
 
                         <If when={ep().peers.length > 0}>
-                          <View class="flex-col gap-1.5 pt-1">
-                            <Text class="text-xs font-medium text-muted-foreground">
+                          <View class="flex-col gap-1.5 pt-1" style={{ minWidth: 0 }}>
+                            <Text
+                              class="text-xs font-medium text-muted-foreground"
+                              style={{ flexShrink: 1, minWidth: 0 }}
+                            >
                               {`Peers (${ep().peers.length})`}
                             </Text>
                             <Each of={ep().peers} key={(peer) => peer.stableId || peer.hostName}>
@@ -684,10 +794,36 @@ export function ToolsScreen(props: { store: AppStore }) {
                                 );
 
                                 return (
-                                  <View class="flex-row flex-wrap items-center justify-between gap-2 rounded border border-border/60 bg-background/50 px-2 py-1.5">
-                                    <View class="flex-1 flex-col gap-0.5">
-                                      <View class="flex-row flex-wrap items-center gap-1.5">
-                                        <Text class="text-xs font-medium text-foreground">
+                                  <View
+                                    class={
+                                      isTerminal()
+                                        ? "flex-row flex-wrap items-center justify-between gap-2 rounded border border-border/60 bg-background/50"
+                                        : "flex-row flex-wrap items-center justify-between gap-2 rounded border border-border/60 bg-background/50 px-2 py-1.5"
+                                    }
+                                    style={{
+                                      minWidth: 0,
+                                      overflow: "hidden",
+                                      ...(isTerminal() ? { padding: 6 } : {}),
+                                    }}
+                                  >
+                                    <View
+                                      class="flex-col gap-0.5"
+                                      style={{
+                                        flexGrow: 1,
+                                        flexShrink: 1,
+                                        flexBasis: 180,
+                                        minWidth: 0,
+                                        maxWidth: "100%",
+                                      }}
+                                    >
+                                      <View
+                                        class="flex-row flex-wrap items-center gap-1.5"
+                                        style={{ minWidth: 0 }}
+                                      >
+                                        <Text
+                                          class="text-xs font-medium text-foreground"
+                                          style={{ flexShrink: 1, minWidth: 0 }}
+                                        >
                                           {peer().hostName || peer().dnsName}
                                         </Text>
                                         <StatusBadge
@@ -700,7 +836,11 @@ export function ToolsScreen(props: { store: AppStore }) {
                                       </View>
                                       <Text
                                         class="text-xs text-muted-foreground"
-                                        style={{ fontFamily: "monospace" }}
+                                        style={{
+                                          fontFamily: "monospace",
+                                          flexShrink: 1,
+                                          minWidth: 0,
+                                        }}
                                       >
                                         {`${peer().tailscaleIps.join(", ") || "—"} · ${peer().os || "unknown"}`}
                                       </Text>
@@ -735,7 +875,10 @@ export function ToolsScreen(props: { store: AppStore }) {
                 </View>
               }
             >
-              <Text class="text-xs text-muted-foreground">
+              <Text
+                class="text-xs text-muted-foreground"
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
                 No Tailscale endpoints active on the current Instance.
               </Text>
             </If>
@@ -748,13 +891,33 @@ export function ToolsScreen(props: { store: AppStore }) {
             <If
               when={store.vpnEndpoints().length === 0}
               else={
-                <View class="flex-col gap-3">
+                <View class="flex-col gap-3" style={{ minWidth: 0 }}>
                   <Each of={store.vpnEndpoints()} key={(ep) => ep.endpointTag}>
                     {(ep) => (
-                      <View class="flex-col gap-2 rounded border border-border bg-muted/25 p-2.5">
-                        <View class="flex-row flex-wrap items-center justify-between gap-2">
-                          <View class="flex-row flex-wrap items-center gap-1.5">
-                            <Text class="text-sm font-semibold text-foreground">
+                      <View
+                        class={
+                          isTerminal()
+                            ? "flex-col gap-2 rounded border border-border bg-muted/25"
+                            : "flex-col gap-2 rounded border border-border bg-muted/25 p-2.5"
+                        }
+                        style={{
+                          minWidth: 0,
+                          overflow: "hidden",
+                          ...(isTerminal() ? { padding: 6 } : {}),
+                        }}
+                      >
+                        <View
+                          class="flex-row flex-wrap items-center justify-between gap-2"
+                          style={{ minWidth: 0 }}
+                        >
+                          <View
+                            class="flex-row flex-wrap items-center gap-1.5"
+                            style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                          >
+                            <Text
+                              class="text-sm font-semibold text-foreground"
+                              style={{ flexShrink: 1, minWidth: 0 }}
+                            >
                               {ep().endpointTag}
                             </Text>
                             <StatusBadge
@@ -773,7 +936,12 @@ export function ToolsScreen(props: { store: AppStore }) {
                         </If>
 
                         <If when={ep().error.length > 0}>
-                          <Text class="text-xs text-destructive">{ep().error}</Text>
+                          <Text
+                            class="text-xs text-destructive"
+                            style={{ flexShrink: 1, minWidth: 0 }}
+                          >
+                            {ep().error}
+                          </Text>
                         </If>
 
                         <If
@@ -784,32 +952,70 @@ export function ToolsScreen(props: { store: AppStore }) {
                             (ep().challengeFields?.length ?? 0) > 0
                           }
                         >
-                          <View class="flex-col gap-2 rounded border border-border bg-background/60 p-2.5">
+                          <View
+                            class={
+                              isTerminal()
+                                ? "flex-col gap-2 rounded border border-border bg-background/60"
+                                : "flex-col gap-2 rounded border border-border bg-background/60 p-2.5"
+                            }
+                            style={{
+                              minWidth: 0,
+                              overflow: "hidden",
+                              ...(isTerminal() ? { padding: 6 } : {}),
+                            }}
+                          >
                             <If when={Boolean(ep().challengeBanner)}>
-                              <Text class="text-xs text-muted-foreground">
+                              <Text
+                                class="text-xs text-muted-foreground"
+                                style={{ flexShrink: 1, minWidth: 0 }}
+                              >
                                 {ep().challengeBanner ?? ""}
                               </Text>
                             </If>
 
-                            <Text class="text-xs font-semibold text-foreground">
+                            <Text
+                              class="text-xs font-semibold text-foreground"
+                              style={{ flexShrink: 1, minWidth: 0 }}
+                            >
                               {ep().challengeMessage || "Authentication Required"}
                             </Text>
 
                             <If when={Boolean(ep().challengeError)}>
-                              <Text class="text-xs text-destructive">
+                              <Text
+                                class="text-xs text-destructive"
+                                style={{ flexShrink: 1, minWidth: 0 }}
+                              >
                                 {ep().challengeError ?? ""}
                               </Text>
                             </If>
 
                             <If when={Boolean(ep().challengeUrl)}>
-                              <View class="flex-col gap-1.5 rounded border border-border/70 bg-muted/30 p-2">
+                              <View
+                                class={
+                                  isTerminal()
+                                    ? "flex-col gap-1.5 rounded border border-border/70 bg-muted/30"
+                                    : "flex-col gap-1.5 rounded border border-border/70 bg-muted/30 p-2"
+                                }
+                                style={{
+                                  minWidth: 0,
+                                  overflow: "hidden",
+                                  ...(isTerminal() ? { padding: 6 } : {}),
+                                }}
+                              >
                                 <Text
                                   class="text-xs text-foreground"
-                                  style={{ fontFamily: "monospace" }}
+                                  style={{
+                                    fontFamily: "monospace",
+                                    flexShrink: 1,
+                                    minWidth: 0,
+                                  }}
                                 >
                                   {ep().challengeUrl ?? ""}
                                 </Text>
-                                <View class="flex-row flex-wrap items-center gap-1.5">
+                                <View
+                                  class="flex-row flex-wrap items-center gap-1.5"
+                                  style={{ minWidth: 0 }}
+                                >
                                   <ActionButton
                                     label="Open URL"
                                     variant="primary"
@@ -839,7 +1045,7 @@ export function ToolsScreen(props: { store: AppStore }) {
                                 Boolean(ep().challengeId)
                               }
                             >
-                              <View class="flex-col gap-1.5">
+                              <View class="flex-col gap-1.5" style={{ minWidth: 0 }}>
                                 <FieldInput
                                   label="Completed Callback / Redirect URL"
                                   value={
@@ -856,7 +1062,10 @@ export function ToolsScreen(props: { store: AppStore }) {
                                   }
                                   testId={`vpn-callback-url-${ep().endpointTag}`}
                                 />
-                                <View class="flex-row justify-end">
+                                <View
+                                  class="flex-row flex-wrap justify-end"
+                                  style={{ minWidth: 0 }}
+                                >
                                   <ActionButton
                                     label={
                                       vpnSubmitting() === ep().endpointTag
@@ -875,7 +1084,7 @@ export function ToolsScreen(props: { store: AppStore }) {
                             </If>
 
                             <If when={(ep().challengeFields?.length ?? 0) > 0}>
-                              <View class="flex-col gap-2">
+                              <View class="flex-col gap-2" style={{ minWidth: 0 }}>
                                 <Each
                                   of={ep().challengeFields ?? []}
                                   key={(f) => f.submissionKey}
@@ -906,7 +1115,10 @@ export function ToolsScreen(props: { store: AppStore }) {
                                   )}
                                 </Each>
 
-                                <View class="flex-row justify-end">
+                                <View
+                                  class="flex-row flex-wrap justify-end"
+                                  style={{ minWidth: 0 }}
+                                >
                                   <ActionButton
                                     label={
                                       vpnSubmitting() === ep().endpointTag
@@ -931,7 +1143,10 @@ export function ToolsScreen(props: { store: AppStore }) {
                 </View>
               }
             >
-              <Text class="text-xs text-muted-foreground">
+              <Text
+                class="text-xs text-muted-foreground"
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
                 No interactive VPN endpoints active on the current Instance.
               </Text>
             </If>
@@ -941,7 +1156,10 @@ export function ToolsScreen(props: { store: AppStore }) {
 
       {/* Panel 3: Binaries */}
       <If when={activeTab() === "binaries"}>
-        <View class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}>
+        <View
+          class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}
+          style={{ minWidth: 0 }}
+        >
           <SectionCard
             title="sing-box Binaries"
             subtitle={
@@ -964,15 +1182,42 @@ export function ToolsScreen(props: { store: AppStore }) {
             <If
               when={store.binaries().length === 0}
               else={
-                <View class="flex-col gap-2">
+                <View class="flex-col gap-2" style={{ minWidth: 0 }}>
                   <Each of={store.binaries()} key={(b) => b.path}>
                     {(bin) => (
-                      <View class="flex-row flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/30 px-2.5 py-2">
-                        <View class="flex-1 flex-col gap-1">
-                          <View class="flex-row flex-wrap items-center gap-1.5">
+                      <View
+                        class={
+                          isTerminal()
+                            ? "flex-row flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/30"
+                            : "flex-row flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/30 px-2.5 py-2"
+                        }
+                        style={{
+                          minWidth: 0,
+                          overflow: "hidden",
+                          ...(isTerminal() ? { padding: 6 } : {}),
+                        }}
+                      >
+                        <View
+                          class="flex-col gap-1"
+                          style={{
+                            flexGrow: 1,
+                            flexShrink: 1,
+                            flexBasis: 220,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }}
+                        >
+                          <View
+                            class="flex-row flex-wrap items-center gap-1.5"
+                            style={{ minWidth: 0 }}
+                          >
                             <Text
                               class="text-sm font-medium text-foreground"
-                              style={{ fontFamily: "monospace" }}
+                              style={{
+                                fontFamily: "monospace",
+                                flexShrink: 1,
+                                minWidth: 0,
+                              }}
                             >
                               {bin().version || "unknown version"}
                             </Text>
@@ -991,11 +1236,18 @@ export function ToolsScreen(props: { store: AppStore }) {
                           </View>
                           <Text
                             class="text-xs text-muted-foreground"
-                            style={{ fontFamily: "monospace" }}
+                            style={{
+                              fontFamily: "monospace",
+                              flexShrink: 1,
+                              minWidth: 0,
+                            }}
                           >
                             {bin().path}
                           </Text>
-                          <Text class="text-xs text-muted-foreground">
+                          <Text
+                            class="text-xs text-muted-foreground"
+                            style={{ flexShrink: 1, minWidth: 0 }}
+                          >
                             {`Tags: ${bin().tags.length > 0 ? bin().tags.join(", ") : "—"}`}
                           </Text>
                         </View>
@@ -1015,7 +1267,10 @@ export function ToolsScreen(props: { store: AppStore }) {
                 </View>
               }
             >
-              <Text class="text-xs text-muted-foreground">
+              <Text
+                class="text-xs text-muted-foreground"
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
                 No sing-box binaries found by the local Daemon. Install a release below.
               </Text>
             </If>
@@ -1025,8 +1280,13 @@ export function ToolsScreen(props: { store: AppStore }) {
             title="Install Release"
             subtitle="Download and verify a sing-box release binary via the local Daemon"
           >
-            <View class={isTerminal() ? "flex-col gap-1.5" : "flex-row items-end gap-2"}>
-              <View class="flex-1">
+            <View
+              class={
+                isTerminal() ? "flex-col gap-1.5" : "flex-row flex-wrap items-end gap-2"
+              }
+              style={{ minWidth: 0 }}
+            >
+              <View style={formFieldStyle(180)}>
                 <FieldInput
                   label="Release Version"
                   value={installVersion()}
@@ -1047,8 +1307,22 @@ export function ToolsScreen(props: { store: AppStore }) {
             </View>
 
             <If when={installProgress() !== null}>
-              <View class="flex-col gap-1.5 rounded border border-border bg-muted/30 p-2.5">
-                <View class="flex-row items-center justify-between gap-2">
+              <View
+                class={
+                  isTerminal()
+                    ? "flex-col gap-1.5 rounded border border-border bg-muted/30"
+                    : "flex-col gap-1.5 rounded border border-border bg-muted/30 p-2.5"
+                }
+                style={{
+                  minWidth: 0,
+                  overflow: "hidden",
+                  ...(isTerminal() ? { padding: 6 } : {}),
+                }}
+              >
+                <View
+                  class="flex-row flex-wrap items-center justify-between gap-2"
+                  style={{ minWidth: 0 }}
+                >
                   <StatusBadge
                     label={installProgress()?.stage || "installing"}
                     tone={
@@ -1061,7 +1335,11 @@ export function ToolsScreen(props: { store: AppStore }) {
                   />
                   <Text
                     class="text-xs text-muted-foreground"
-                    style={{ fontFamily: "monospace" }}
+                    style={{
+                      fontFamily: "monospace",
+                      flexShrink: 1,
+                      minWidth: 0,
+                    }}
                   >
                     {installProgress()?.totalBytes
                       ? `${formatBytes(installProgress()?.downloadedBytes ?? 0)} / ${formatBytes(installProgress()?.totalBytes ?? 0)}`
@@ -1072,7 +1350,10 @@ export function ToolsScreen(props: { store: AppStore }) {
                 <If
                   when={isTerminal()}
                   else={
-                    <View class="h-2 w-full overflow-hidden rounded bg-muted">
+                    <View
+                      class="h-2 w-full overflow-hidden rounded bg-muted"
+                      style={{ minWidth: 0, overflow: "hidden" }}
+                    >
                       <View
                         class="h-2 bg-primary"
                         style={{ width: `${installPercent()}%` }}
@@ -1082,7 +1363,11 @@ export function ToolsScreen(props: { store: AppStore }) {
                 >
                   <Text
                     class="text-xs text-foreground"
-                    style={{ fontFamily: "monospace" }}
+                    style={{
+                      fontFamily: "monospace",
+                      flexShrink: 1,
+                      minWidth: 0,
+                    }}
                   >
                     {renderAsciiBar(installPercent())}
                   </Text>
@@ -1091,7 +1376,12 @@ export function ToolsScreen(props: { store: AppStore }) {
             </If>
 
             <If when={installError() !== null}>
-              <Text class="text-xs text-destructive">{installError() ?? ""}</Text>
+              <Text
+                class="text-xs text-destructive"
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
+                {installError() ?? ""}
+              </Text>
             </If>
           </SectionCard>
         </View>
@@ -1099,7 +1389,10 @@ export function ToolsScreen(props: { store: AppStore }) {
 
       {/* Panel 4: Daemon & Settings */}
       <If when={activeTab() === "settings"}>
-        <View class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}>
+        <View
+          class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}
+          style={{ minWidth: 0 }}
+        >
           <SectionCard
             title="Daemon Status"
             subtitle="Local sbxd supervisor metadata and OS integration"
@@ -1118,12 +1411,15 @@ export function ToolsScreen(props: { store: AppStore }) {
             <If
               when={store.daemonInfo() !== null}
               else={
-                <Text class="text-xs text-muted-foreground">
+                <Text
+                  class="text-xs text-muted-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
                   Local Daemon metadata unavailable.
                 </Text>
               }
             >
-              <View class="flex-col gap-1">
+              <View class="flex-col gap-1" style={{ minWidth: 0 }}>
                 <KeyValueRow
                   label="Daemon Version"
                   value={store.daemonInfo()?.daemonVersion || "—"}
@@ -1156,9 +1452,18 @@ export function ToolsScreen(props: { store: AppStore }) {
             </If>
 
             <If when={store.serviceStatus() !== null}>
-              <View class="flex-col gap-1 border-t border-border pt-2">
-                <View class="flex-row flex-wrap items-center gap-1.5">
-                  <Text class="text-xs font-medium text-muted-foreground">
+              <View
+                class="flex-col gap-1 border-t border-border pt-2"
+                style={{ minWidth: 0 }}
+              >
+                <View
+                  class="flex-row flex-wrap items-center gap-1.5"
+                  style={{ minWidth: 0 }}
+                >
+                  <Text
+                    class="text-xs font-medium text-muted-foreground"
+                    style={{ flexShrink: 1, minWidth: 0 }}
+                  >
                     Elevated Daemon Integration:
                   </Text>
                   <StatusBadge
@@ -1188,31 +1493,33 @@ export function ToolsScreen(props: { store: AppStore }) {
             title="Application Settings"
             subtitle="Desktop lifecycle and Daemon startup preferences"
           >
-            <FieldSwitch
-              label="Close to Tray"
-              checked={store.settings().close_to_tray}
-              description="Keep sbx running in the system tray when closing the desktop window"
-              onChange={(checked) => updateSetting({ close_to_tray: checked })}
-            />
-            <FieldSwitch
-              label="Launch GUI at Login"
-              checked={store.settings().gui_autostart}
-              description="Start the sbx desktop app automatically when signing in"
-              onChange={(checked) => updateSetting({ gui_autostart: checked })}
-            />
-            <FieldSwitch
-              label="Autostart Daemon"
-              checked={store.settings().daemon_autostart}
-              description="Keep the local sbxd Daemon started automatically"
-              onChange={(checked) => updateSetting({ daemon_autostart: checked })}
-            />
+            <View class="flex-col gap-2" style={{ minWidth: 0 }}>
+              <FieldSwitch
+                label="Close to Tray"
+                checked={store.settings().close_to_tray}
+                description="Keep sbx running in the system tray when closing the desktop window"
+                onChange={(checked) => updateSetting({ close_to_tray: checked })}
+              />
+              <FieldSwitch
+                label="Launch GUI at Login"
+                checked={store.settings().gui_autostart}
+                description="Start the sbx desktop app automatically when signing in"
+                onChange={(checked) => updateSetting({ gui_autostart: checked })}
+              />
+              <FieldSwitch
+                label="Autostart Daemon"
+                checked={store.settings().daemon_autostart}
+                description="Keep the local sbxd Daemon started automatically"
+                onChange={(checked) => updateSetting({ daemon_autostart: checked })}
+              />
+            </View>
           </SectionCard>
 
           <SectionCard
             title="Workspace Paths"
             subtitle="Configuration and state directories used by sbx"
           >
-            <View class="flex-col gap-1">
+            <View class="flex-col gap-1" style={{ minWidth: 0 }}>
               <KeyValueRow label="Config Dir" value={store.paths.configDir} mono />
               <KeyValueRow label="State Dir" value={store.paths.stateDir} mono />
               <KeyValueRow label="Settings" value={store.paths.settingsPath} mono />

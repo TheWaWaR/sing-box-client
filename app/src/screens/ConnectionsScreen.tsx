@@ -38,7 +38,10 @@ export function ConnectionsScreen(props: { store: AppStore }) {
   );
 
   return (
-    <View class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}>
+    <View
+      class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}
+      style={{ minWidth: 0 }}
+    >
       <SectionCard
         title="Active Connections"
         subtitle={`${filteredConnections().length} of ${store.connections().length} active · ↑ ${formatBytes(totalUp())} · ↓ ${formatBytes(totalDown())}`}
@@ -54,13 +57,25 @@ export function ConnectionsScreen(props: { store: AppStore }) {
           />
         }
       >
-        <FieldInput
-          label="Filter Connections"
-          value={filter()}
-          placeholder="Match domain, destination, rule, outbound, or process..."
-          onChange={(v) => filter.set(v)}
-          testId="connections-filter"
-        />
+        <View class="flex-row flex-wrap items-end gap-2" style={{ minWidth: 0 }}>
+          <View
+            style={{
+              flexGrow: 1,
+              flexShrink: 1,
+              flexBasis: 160,
+              minWidth: 0,
+              maxWidth: "100%",
+            }}
+          >
+            <FieldInput
+              label="Filter Connections"
+              value={filter()}
+              placeholder="Match domain, destination, rule, outbound, or process..."
+              onChange={(v) => filter.set(v)}
+              testId="connections-filter"
+            />
+          </View>
+        </View>
       </SectionCard>
 
       <SectionCard
@@ -76,8 +91,13 @@ export function ConnectionsScreen(props: { store: AppStore }) {
           else={
             <Scroll
               class="w-full"
-              style={{ maxHeight: isTerminal() ? 240 : 520 }}
+              style={{
+                minWidth: 0,
+                minHeight: 0,
+                maxHeight: isTerminal() ? 240 : 520,
+              }}
               contentClass={isTerminal() ? "flex-col gap-1.5" : "flex-col gap-2"}
+              contentStyle={{ minWidth: 0 }}
             >
               <Each of={filteredConnections()} key={(c) => c.id}>
                 {(conn) => {
@@ -96,12 +116,29 @@ export function ConnectionsScreen(props: { store: AppStore }) {
                     <View
                       class={
                         isTerminal()
-                          ? "flex-col gap-1 rounded border border-border bg-muted/30 px-2 py-1.5"
+                          ? "flex-col gap-1 rounded border border-border bg-muted/30"
                           : "flex-col gap-1.5 rounded-md border border-border bg-muted/30 px-3 py-2"
                       }
+                      style={{
+                        minWidth: 0,
+                        overflow: "hidden",
+                        ...(isTerminal() ? { padding: 6 } : {}),
+                      }}
                     >
-                      <View class="flex-row flex-wrap items-center justify-between gap-2">
-                        <View class="flex-1 flex-row flex-wrap items-center gap-1.5">
+                      <View
+                        class="flex-row flex-wrap items-center justify-between gap-2"
+                        style={{ minWidth: 0 }}
+                      >
+                        <View
+                          class="flex-row flex-wrap items-center gap-1.5"
+                          style={{
+                            flexGrow: 1,
+                            flexShrink: 1,
+                            flexBasis: 180,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }}
+                        >
                           <StatusBadge
                             label={(conn().network || "tcp").toUpperCase()}
                             tone="accent"
@@ -109,15 +146,25 @@ export function ConnectionsScreen(props: { store: AppStore }) {
                           <If when={conn().protocol.length > 0}>
                             <StatusBadge label={conn().protocol} tone="muted" />
                           </If>
-                          <Text class="text-sm font-medium text-foreground">
+                          <Text
+                            class="text-sm font-medium text-foreground"
+                            style={{ flexShrink: 1, minWidth: 0 }}
+                          >
                             {targetHost()}
                           </Text>
                         </View>
 
-                        <View class="flex-row items-center gap-2">
+                        <View
+                          class="flex-row flex-wrap items-center gap-2"
+                          style={{ minWidth: 0, maxWidth: "100%", flexShrink: 1 }}
+                        >
                           <Text
                             class="text-xs text-muted-foreground"
-                            style={{ fontFamily: "monospace" }}
+                            style={{
+                              fontFamily: "monospace",
+                              flexShrink: 1,
+                              minWidth: 0,
+                            }}
                           >
                             {`↑ ${formatBytes(conn().uplinkTotal)}  ↓ ${formatBytes(conn().downlinkTotal)}`}
                           </Text>
@@ -132,8 +179,14 @@ export function ConnectionsScreen(props: { store: AppStore }) {
                         </View>
                       </View>
 
-                      <View class="flex-row flex-wrap items-center justify-between gap-2">
-                        <Text class="text-xs text-muted-foreground">
+                      <View
+                        class="flex-row flex-wrap items-center justify-between gap-2"
+                        style={{ minWidth: 0 }}
+                      >
+                        <Text
+                          class="text-xs text-muted-foreground"
+                          style={{ flexShrink: 1, minWidth: 0 }}
+                        >
                           {routePath()}
                         </Text>
                         <If
@@ -143,7 +196,11 @@ export function ConnectionsScreen(props: { store: AppStore }) {
                         >
                           <Text
                             class="text-xs text-muted-foreground"
-                            style={{ fontFamily: "monospace" }}
+                            style={{
+                              fontFamily: "monospace",
+                              flexShrink: 1,
+                              minWidth: 0,
+                            }}
                           >
                             {conn().destination}
                           </Text>
@@ -153,7 +210,11 @@ export function ConnectionsScreen(props: { store: AppStore }) {
                       <If when={Boolean(conn().processPath)}>
                         <Text
                           class="text-xs text-muted-foreground"
-                          style={{ fontFamily: "monospace" }}
+                          style={{
+                            fontFamily: "monospace",
+                            flexShrink: 1,
+                            minWidth: 0,
+                          }}
                         >
                           {`Process: ${conn().processPath ?? ""}`}
                         </Text>
@@ -165,7 +226,10 @@ export function ConnectionsScreen(props: { store: AppStore }) {
             </Scroll>
           }
         >
-          <Text class="text-xs text-muted-foreground">
+          <Text
+            class="text-xs text-muted-foreground"
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
             {store.connections().length === 0
               ? "No active connections reported by the Instance."
               : `No connections match "${filter().trim()}".`}

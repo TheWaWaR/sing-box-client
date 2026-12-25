@@ -178,11 +178,41 @@ export function DashboardScreen(props: { store: AppStore }) {
   }
 
   const metricTileClass = isTerminal()
-    ? "flex-col gap-0.5 rounded border border-border bg-muted/40 px-2 py-1"
-    : "flex-1 min-w-[140px] flex-col gap-1 rounded-md border border-border bg-muted/40 px-3 py-2";
+    ? "flex-col gap-0.5 rounded border border-border bg-muted/40"
+    : "flex-col gap-1 rounded-md border border-border bg-muted/40 px-3 py-2";
+
+  const metricTileStyle = isTerminal()
+    ? ({
+        minWidth: 0,
+        overflow: "hidden",
+        paddingHorizontal: 6,
+        paddingVertical: 4,
+      } as const)
+    : ({
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: 140,
+        minWidth: 0,
+        maxWidth: "100%",
+        overflow: "hidden",
+      } as const);
+
+  const formFieldStyle = (basis = 160) =>
+    isTerminal()
+      ? ({ width: "100%", minWidth: 0 } as const)
+      : ({
+          flexGrow: 1,
+          flexShrink: 1,
+          flexBasis: basis,
+          minWidth: 0,
+          maxWidth: "100%",
+        } as const);
 
   return (
-    <View class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}>
+    <View
+      class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}
+      style={{ minWidth: 0 }}
+    >
       {/* Runtime Status Card */}
       <SectionCard
         title="Runtime Status"
@@ -192,7 +222,10 @@ export function DashboardScreen(props: { store: AppStore }) {
             : "Connecting to Target..."
         }
         actions={
-          <View class="flex-row flex-wrap items-center gap-1.5">
+          <View
+            class="flex-row flex-wrap items-center gap-1.5"
+            style={{ minWidth: 0, maxWidth: "100%", flexShrink: 1 }}
+          >
             <StatusBadge
               label={store.instanceState().status}
               tone={statusTone(store.instanceState().status)}
@@ -207,17 +240,25 @@ export function DashboardScreen(props: { store: AppStore }) {
           </View>
         }
       >
-        <View class="flex-col gap-2">
-          <Text class="text-xs text-muted-foreground">Active Profile</Text>
+        <View class="flex-col gap-2" style={{ minWidth: 0 }}>
+          <Text
+            class="text-xs text-muted-foreground"
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
+            Active Profile
+          </Text>
           <If
             when={store.profiles().length > 0}
             else={
-              <Text class="text-xs text-muted-foreground">
+              <Text
+                class="text-xs text-muted-foreground"
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
                 No Profiles configured yet. Create one in Profiles.
               </Text>
             }
           >
-            <View class="flex-row flex-wrap gap-1.5">
+            <View class="flex-row flex-wrap gap-1.5" style={{ minWidth: 0 }}>
               <Each of={store.profiles()} key={(p) => p.id}>
                 {(profile) => (
                   <ChipButton
@@ -232,7 +273,7 @@ export function DashboardScreen(props: { store: AppStore }) {
           </If>
         </View>
 
-        <View class="flex-row flex-wrap items-center gap-2">
+        <View class="flex-row flex-wrap items-center gap-2" style={{ minWidth: 0 }}>
           <ActionButton
             label="Start"
             variant="primary"
@@ -267,12 +308,15 @@ export function DashboardScreen(props: { store: AppStore }) {
         </View>
 
         <If when={!daemonAvailable()}>
-          <Text class="text-xs text-muted-foreground">
+          <Text
+            class="text-xs text-muted-foreground"
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
             Daemon controls are disabled on Remote Targets (observe-only lifecycle).
           </Text>
         </If>
 
-        <View class="flex-col gap-1">
+        <View class="flex-col gap-1" style={{ minWidth: 0 }}>
           <KeyValueRow
             label="Instance Profile"
             value={store.instanceState().profileId || activeProfileId() || "—"}
@@ -294,8 +338,24 @@ export function DashboardScreen(props: { store: AppStore }) {
         </View>
 
         <If when={store.instanceState().lastError.length > 0}>
-          <View class="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5">
-            <Text class="text-xs text-destructive">{store.instanceState().lastError}</Text>
+          <View
+            class={
+              isTerminal()
+                ? "rounded border border-destructive/40 bg-destructive/10"
+                : "rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5"
+            }
+            style={{
+              minWidth: 0,
+              overflow: "hidden",
+              ...(isTerminal() ? { paddingHorizontal: 6, paddingVertical: 4 } : {}),
+            }}
+          >
+            <Text
+              class="text-xs text-destructive"
+              style={{ flexShrink: 1, minWidth: 0 }}
+            >
+              {store.instanceState().lastError}
+            </Text>
           </View>
         </If>
       </SectionCard>
@@ -312,47 +372,95 @@ export function DashboardScreen(props: { store: AppStore }) {
         <If
           when={isTerminal()}
           else={
-            <View class="flex-row flex-wrap gap-2">
-              <View class={metricTileClass}>
-                <Text class="text-xs text-muted-foreground">Uplink</Text>
-                <Text class="text-sm font-semibold text-foreground">
+            <View class="flex-row flex-wrap gap-2" style={{ minWidth: 0 }}>
+              <View class={metricTileClass} style={metricTileStyle}>
+                <Text
+                  class="text-xs text-muted-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
+                  Uplink
+                </Text>
+                <Text
+                  class="text-sm font-semibold text-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
                   {formatSpeed(store.liveMetrics().uplink)}
                 </Text>
               </View>
-              <View class={metricTileClass}>
-                <Text class="text-xs text-muted-foreground">Downlink</Text>
-                <Text class="text-sm font-semibold text-foreground">
+              <View class={metricTileClass} style={metricTileStyle}>
+                <Text
+                  class="text-xs text-muted-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
+                  Downlink
+                </Text>
+                <Text
+                  class="text-sm font-semibold text-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
                   {formatSpeed(store.liveMetrics().downlink)}
                 </Text>
               </View>
-              <View class={metricTileClass}>
-                <Text class="text-xs text-muted-foreground">Total Up / Down</Text>
-                <Text class="text-sm font-semibold text-foreground">
+              <View class={metricTileClass} style={metricTileStyle}>
+                <Text
+                  class="text-xs text-muted-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
+                  Total Up / Down
+                </Text>
+                <Text
+                  class="text-sm font-semibold text-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
                   {`${formatBytes(store.liveMetrics().uplinkTotal)} / ${formatBytes(store.liveMetrics().downlinkTotal)}`}
                 </Text>
               </View>
-              <View class={metricTileClass}>
-                <Text class="text-xs text-muted-foreground">Memory</Text>
-                <Text class="text-sm font-semibold text-foreground">
+              <View class={metricTileClass} style={metricTileStyle}>
+                <Text
+                  class="text-xs text-muted-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
+                  Memory
+                </Text>
+                <Text
+                  class="text-sm font-semibold text-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
                   {formatBytes(store.liveMetrics().memory)}
                 </Text>
               </View>
-              <View class={metricTileClass}>
-                <Text class="text-xs text-muted-foreground">Connections</Text>
-                <Text class="text-sm font-semibold text-foreground">
+              <View class={metricTileClass} style={metricTileStyle}>
+                <Text
+                  class="text-xs text-muted-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
+                  Connections
+                </Text>
+                <Text
+                  class="text-sm font-semibold text-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
                   {`${store.liveMetrics().connectionsIn} in / ${store.liveMetrics().connectionsOut} out`}
                 </Text>
               </View>
-              <View class={metricTileClass}>
-                <Text class="text-xs text-muted-foreground">Goroutines</Text>
-                <Text class="text-sm font-semibold text-foreground">
+              <View class={metricTileClass} style={metricTileStyle}>
+                <Text
+                  class="text-xs text-muted-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
+                  Goroutines
+                </Text>
+                <Text
+                  class="text-sm font-semibold text-foreground"
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
                   {String(store.liveMetrics().goroutines)}
                 </Text>
               </View>
             </View>
           }
         >
-          <View class="flex-col gap-1">
+          <View class="flex-col gap-1" style={{ minWidth: 0 }}>
             <KeyValueRow
               label="Speed (Up / Down)"
               value={`${formatSpeed(store.liveMetrics().uplink)} / ${formatSpeed(store.liveMetrics().downlink)}`}
@@ -384,17 +492,25 @@ export function DashboardScreen(props: { store: AppStore }) {
 
       {/* Quick Controls Card */}
       <SectionCard title="Quick Controls" subtitle="Clash mode and OS system proxy">
-        <View class="flex-col gap-1.5">
-          <Text class="text-xs text-muted-foreground">Clash Mode</Text>
+        <View class="flex-col gap-1.5" style={{ minWidth: 0 }}>
+          <Text
+            class="text-xs text-muted-foreground"
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
+            Clash Mode
+          </Text>
           <If
             when={store.clashMode().modeList.length > 0}
             else={
-              <Text class="text-xs text-muted-foreground">
+              <Text
+                class="text-xs text-muted-foreground"
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
                 No Clash modes reported. Start an Instance with Clash API enabled.
               </Text>
             }
           >
-            <View class="flex-row flex-wrap gap-1.5">
+            <View class="flex-row flex-wrap gap-1.5" style={{ minWidth: 0 }}>
               <Each of={store.clashMode().modeList}>
                 {(mode) => (
                   <ChipButton
@@ -411,26 +527,28 @@ export function DashboardScreen(props: { store: AppStore }) {
           </If>
         </View>
 
-        <FieldSwitch
-          label="System Proxy"
-          checked={
-            store.systemProxy()?.enabled ?? store.instanceState().systemProxyEnabled
-          }
-          description={
-            !daemonAvailable()
-              ? "Unavailable on Remote Targets"
-              : store.systemProxy()
-                ? `${store.systemProxy()?.host}:${store.systemProxy()?.port} · ${store.systemProxy()?.backend || "OS backend"}${store.systemProxy()?.supported === false ? " (unsupported)" : ""}`
-                : "127.0.0.1:7890 · Local Daemon proxy control"
-          }
-          onChange={(checked) => {
-            if (!daemonAvailable()) {
-              store.showError("System Proxy requires a connected Local Target.");
-              return;
+        <View style={{ minWidth: 0 }}>
+          <FieldSwitch
+            label="System Proxy"
+            checked={
+              store.systemProxy()?.enabled ?? store.instanceState().systemProxyEnabled
             }
-            void store.toggleSystemProxy(checked);
-          }}
-        />
+            description={
+              !daemonAvailable()
+                ? "Unavailable on Remote Targets"
+                : store.systemProxy()
+                  ? `${store.systemProxy()?.host}:${store.systemProxy()?.port} · ${store.systemProxy()?.backend || "OS backend"}${store.systemProxy()?.supported === false ? " (unsupported)" : ""}`
+                  : "127.0.0.1:7890 · Local Daemon proxy control"
+            }
+            onChange={(checked) => {
+              if (!daemonAvailable()) {
+                store.showError("System Proxy requires a connected Local Target.");
+                return;
+              }
+              void store.toggleSystemProxy(checked);
+            }}
+          />
+        </View>
       </SectionCard>
 
       {/* Target Manager Card */}
@@ -438,7 +556,7 @@ export function DashboardScreen(props: { store: AppStore }) {
         title="Target Manager"
         subtitle="Switch between Local Daemon and Remote sing-box API Targets"
       >
-        <View class="flex-col gap-2">
+        <View class="flex-col gap-2" style={{ minWidth: 0 }}>
           <Each of={store.settings().targets} key={(t) => t.id}>
             {(target) => {
               const targetSummary = computed(() => {
@@ -449,10 +567,36 @@ export function DashboardScreen(props: { store: AppStore }) {
               });
 
               return (
-                <View class="flex-row flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/30 px-2.5 py-2">
-                  <View class="flex-1 flex-col gap-0.5">
-                    <View class="flex-row flex-wrap items-center gap-1.5">
-                      <Text class="text-sm font-medium text-foreground">
+                <View
+                  class={
+                    isTerminal()
+                      ? "flex-row flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/30"
+                      : "flex-row flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/30 px-2.5 py-2"
+                  }
+                  style={{
+                    minWidth: 0,
+                    overflow: "hidden",
+                    ...(isTerminal() ? { padding: 6 } : {}),
+                  }}
+                >
+                  <View
+                    class="flex-col gap-0.5"
+                    style={{
+                      flexGrow: 1,
+                      flexShrink: 1,
+                      flexBasis: 200,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
+                    <View
+                      class="flex-row flex-wrap items-center gap-1.5"
+                      style={{ minWidth: 0 }}
+                    >
+                      <Text
+                        class="text-sm font-medium text-foreground"
+                        style={{ flexShrink: 1, minWidth: 0 }}
+                      >
                         {target().name}
                       </Text>
                       <StatusBadge
@@ -468,10 +612,18 @@ export function DashboardScreen(props: { store: AppStore }) {
                         />
                       </If>
                     </View>
-                    <Text class="text-xs text-muted-foreground">{targetSummary()}</Text>
+                    <Text
+                      class="text-xs text-muted-foreground"
+                      style={{ flexShrink: 1, minWidth: 0 }}
+                    >
+                      {targetSummary()}
+                    </Text>
                   </View>
 
-                  <View class="flex-row items-center gap-1.5">
+                  <View
+                    class="flex-row flex-wrap items-center gap-1.5"
+                    style={{ minWidth: 0, maxWidth: "100%", flexShrink: 1 }}
+                  >
                     <ChipButton
                       label={activeTargetId() === target().id ? "Active" : "Switch"}
                       active={activeTargetId() === target().id}
@@ -495,10 +647,18 @@ export function DashboardScreen(props: { store: AppStore }) {
           </Each>
         </View>
 
-        <View class="flex-col gap-2 border-t border-border pt-3">
-          <Text class="text-xs font-semibold text-foreground">Add Remote Target</Text>
-          <View class={isTerminal() ? "flex-col gap-1.5" : "flex-row flex-wrap gap-2"}>
-            <View class={isTerminal() ? "w-full" : "flex-1 min-w-[160px]"}>
+        <View class="flex-col gap-2 border-t border-border pt-3" style={{ minWidth: 0 }}>
+          <Text
+            class="text-xs font-semibold text-foreground"
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
+            Add Remote Target
+          </Text>
+          <View
+            class={isTerminal() ? "flex-col gap-1.5" : "flex-row flex-wrap gap-2"}
+            style={{ minWidth: 0 }}
+          >
+            <View style={formFieldStyle(160)}>
               <FieldInput
                 label="Target ID"
                 value={newTargetId()}
@@ -507,7 +667,7 @@ export function DashboardScreen(props: { store: AppStore }) {
                 testId="remote-target-id"
               />
             </View>
-            <View class={isTerminal() ? "w-full" : "flex-1 min-w-[160px]"}>
+            <View style={formFieldStyle(160)}>
               <FieldInput
                 label="Display Name"
                 value={newTargetName()}
@@ -517,8 +677,11 @@ export function DashboardScreen(props: { store: AppStore }) {
               />
             </View>
           </View>
-          <View class={isTerminal() ? "flex-col gap-1.5" : "flex-row flex-wrap gap-2"}>
-            <View class={isTerminal() ? "w-full" : "flex-1 min-w-[200px]"}>
+          <View
+            class={isTerminal() ? "flex-col gap-1.5" : "flex-row flex-wrap gap-2"}
+            style={{ minWidth: 0 }}
+          >
+            <View style={formFieldStyle(200)}>
               <FieldInput
                 label="API URL"
                 value={newTargetUrl()}
@@ -527,7 +690,7 @@ export function DashboardScreen(props: { store: AppStore }) {
                 testId="remote-target-url"
               />
             </View>
-            <View class={isTerminal() ? "w-full" : "flex-1 min-w-[160px]"}>
+            <View style={formFieldStyle(160)}>
               <FieldInput
                 label="Secret"
                 value={newTargetSecret()}
@@ -538,7 +701,7 @@ export function DashboardScreen(props: { store: AppStore }) {
               />
             </View>
           </View>
-          <View class="flex-row justify-end">
+          <View class="flex-row flex-wrap justify-end" style={{ minWidth: 0 }}>
             <ActionButton
               label="Add Remote Target"
               variant="primary"

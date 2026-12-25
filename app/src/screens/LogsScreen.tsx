@@ -65,12 +65,18 @@ export function LogsScreen(props: { store: AppStore }) {
   });
 
   return (
-    <View class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}>
+    <View
+      class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}
+      style={{ minWidth: 0 }}
+    >
       <SectionCard
         title="Instance Logs"
         subtitle={`${filteredLogs().length} of ${store.logs().length} entries`}
         actions={
-          <View class="flex-row flex-wrap items-center gap-1.5">
+          <View
+            class="flex-row flex-wrap items-center gap-1.5"
+            style={{ minWidth: 0, maxWidth: "100%", flexShrink: 1 }}
+          >
             <StatusBadge
               label={store.logsPaused() ? "Paused" : "Live"}
               tone={store.logsPaused() ? "warn" : "ok"}
@@ -92,7 +98,7 @@ export function LogsScreen(props: { store: AppStore }) {
           </View>
         }
       >
-        <View class="flex-row flex-wrap gap-1.5">
+        <View class="flex-row flex-wrap gap-1.5" style={{ minWidth: 0 }}>
           <Each of={LOG_LEVELS}>
             {(lvl) => (
               <ChipButton
@@ -105,13 +111,15 @@ export function LogsScreen(props: { store: AppStore }) {
           </Each>
         </View>
 
-        <FieldInput
-          label="Search Logs"
-          value={search()}
-          placeholder="Filter log messages..."
-          onChange={(v) => search.set(v)}
-          testId="logs-search"
-        />
+        <View style={{ minWidth: 0 }}>
+          <FieldInput
+            label="Search Logs"
+            value={search()}
+            placeholder="Filter log messages..."
+            onChange={(v) => search.set(v)}
+            testId="logs-search"
+          />
+        </View>
       </SectionCard>
 
       <SectionCard
@@ -123,25 +131,38 @@ export function LogsScreen(props: { store: AppStore }) {
           else={
             <Scroll
               class="w-full"
-              style={{ maxHeight: isTerminal() ? 240 : 520 }}
+              style={{
+                minWidth: 0,
+                minHeight: 0,
+                maxHeight: isTerminal() ? 240 : 520,
+              }}
               contentClass="flex-col gap-1"
+              contentStyle={{ minWidth: 0 }}
             >
               <Each of={filteredLogs()} key="index">
                 {(entry) => (
                   <View
                     class={
                       isTerminal()
-                        ? "flex-row items-start gap-1.5 border-b border-border/40 py-0.5"
-                        : "flex-row items-start gap-2 rounded border border-border/50 bg-muted/20 px-2.5 py-1.5"
+                        ? "flex-row flex-wrap items-start gap-1.5 border-b border-border/40 py-0.5"
+                        : "flex-row flex-wrap items-start gap-2 rounded border border-border/50 bg-muted/20 px-2.5 py-1.5"
                     }
+                    style={{ minWidth: 0, overflow: "hidden" }}
                   >
                     <StatusBadge
                       label={entry().level.toUpperCase()}
                       tone={levelTone(entry().level)}
                     />
                     <Text
-                      class="flex-1 text-xs text-foreground"
-                      style={{ fontFamily: "monospace" }}
+                      class="text-xs text-foreground"
+                      style={{
+                        flexGrow: 1,
+                        flexShrink: 1,
+                        flexBasis: 120,
+                        minWidth: 0,
+                        maxWidth: "100%",
+                        fontFamily: "monospace",
+                      }}
                     >
                       {entry().message}
                     </Text>
@@ -151,7 +172,10 @@ export function LogsScreen(props: { store: AppStore }) {
             </Scroll>
           }
         >
-          <Text class="text-xs text-muted-foreground">
+          <Text
+            class="text-xs text-muted-foreground"
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
             {store.logs().length === 0
               ? "No logs received yet. Start an Instance to stream logs."
               : "No log entries match the active filters."}

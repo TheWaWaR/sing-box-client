@@ -1460,7 +1460,7 @@ export function ModulesScreen(props: { store: AppStore }) {
     };
 
     return (
-      <View style={{ gap: 8 }}>
+      <View style={{ gap: 8, minWidth: 0 }}>
         <View
           style={{
             flexDirection: "row",
@@ -1468,14 +1468,28 @@ export function ModulesScreen(props: { store: AppStore }) {
             justifyContent: "space-between",
             alignItems: "center",
             gap: 6,
+            minWidth: 0,
           }}
         >
-          <Text class="text-foreground font-semibold">
+          <Text
+            class="text-foreground font-semibold"
+            style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+          >
             {isDns
               ? `DNS Pipeline Rules (${rulesSignal().length})`
               : `Routing Pipeline Rules (${rulesSignal().length})`}
           </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 6,
+              flexShrink: 1,
+              minWidth: 0,
+              maxWidth: "100%",
+            }}
+          >
             <ActionButton
               label="+ Add Rule"
               variant="primary"
@@ -1518,7 +1532,9 @@ export function ModulesScreen(props: { store: AppStore }) {
         </View>
 
         <If when={rulesSignal().length === 0}>
-          <Text class="text-muted-foreground">No rules defined yet.</Text>
+          <Text class="text-muted-foreground" style={{ flexShrink: 1, minWidth: 0 }}>
+            No rules defined yet.
+          </Text>
         </If>
 
         <Each of={rulesSignal()} key="index">
@@ -1531,7 +1547,12 @@ export function ModulesScreen(props: { store: AppStore }) {
                     ? "bg-muted/30 border border-primary/50 rounded"
                     : "bg-card border border-border rounded"
                 }
-                style={{ padding: terminal ? 6 : 10, gap: 8 }}
+                style={{
+                  padding: terminal ? 6 : 10,
+                  gap: 8,
+                  minWidth: 0,
+                  overflow: "hidden",
+                }}
               >
                 <View
                   style={{
@@ -1540,10 +1561,24 @@ export function ModulesScreen(props: { store: AppStore }) {
                     justifyContent: "space-between",
                     alignItems: "center",
                     gap: 6,
+                    minWidth: 0,
                   }}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: 6,
+                      flexShrink: 1,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
+                    <Text
+                      class="text-muted-foreground font-semibold"
+                      style={{ fontSize: 12, flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                    >
                       {`#${idx() + 1}`}
                     </Text>
                     <StatusBadge
@@ -1557,7 +1592,17 @@ export function ModulesScreen(props: { store: AppStore }) {
                       }
                     />
                   </View>
-                  <View style={{ flexDirection: "row", gap: 4 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: 4,
+                      flexShrink: 1,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
                     <ActionButton
                       label="Up"
                       variant="ghost"
@@ -1580,11 +1625,11 @@ export function ModulesScreen(props: { store: AppStore }) {
                   </View>
                 </View>
 
-                <View style={{ gap: 4 }}>
+                <View style={{ gap: 4, minWidth: 0 }}>
                   <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
                     Action
                   </Text>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, minWidth: 0 }}>
                     <Each of={actions} key={(a) => a}>
                       {(act) => (
                         <ChipButton
@@ -1641,11 +1686,11 @@ export function ModulesScreen(props: { store: AppStore }) {
                 </If>
 
                 <If when={rule().action === "reject"}>
-                  <View style={{ gap: 4 }}>
+                  <View style={{ gap: 4, minWidth: 0 }}>
                     <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
                       Reject Method
                     </Text>
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, minWidth: 0 }}>
                       <Each
                         of={
                           isDns
@@ -1668,7 +1713,7 @@ export function ModulesScreen(props: { store: AppStore }) {
                   </View>
                 </If>
 
-                <View style={{ gap: 6 }}>
+                <View style={{ gap: 6, minWidth: 0 }}>
                   <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
                     {`Conditions (${rule().conditions.length})`}
                   </Text>
@@ -1679,11 +1724,25 @@ export function ModulesScreen(props: { store: AppStore }) {
                         <View
                           style={{
                             flexDirection: terminal ? "column" : "row",
+                            flexWrap: terminal ? "nowrap" : "wrap",
                             alignItems: terminal ? "stretch" : "flex-end",
                             gap: 6,
+                            minWidth: 0,
                           }}
                         >
-                          <View style={{ width: terminal ? "100%" : 170 }}>
+                          <View
+                            style={
+                              terminal
+                                ? { width: "100%", minWidth: 0 }
+                                : {
+                                    flexGrow: 1,
+                                    flexShrink: 1,
+                                    flexBasis: 140,
+                                    minWidth: 0,
+                                    maxWidth: "100%",
+                                  }
+                            }
+                          >
                             <FieldInput
                               label="Key"
                               value={cond().key}
@@ -1697,7 +1756,20 @@ export function ModulesScreen(props: { store: AppStore }) {
                               }
                             />
                           </View>
-                          <View style={{ flex: 1 }}>
+                          <View
+                            style={
+                              terminal
+                                ? { width: "100%", minWidth: 0, overflow: "hidden" }
+                                : {
+                                    flexGrow: 3,
+                                    flexShrink: 1,
+                                    flexBasis: 200,
+                                    minWidth: 0,
+                                    maxWidth: "100%",
+                                    overflow: "hidden",
+                                  }
+                            }
+                          >
                             <FieldInput
                               label={
                                 isLineRegex()
@@ -1733,9 +1805,9 @@ export function ModulesScreen(props: { store: AppStore }) {
 
                   <View
                     class="bg-muted/20 border border-border rounded"
-                    style={{ padding: 6, gap: 6 }}
+                    style={{ padding: 6, gap: 6, minWidth: 0, overflow: "hidden" }}
                   >
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, minWidth: 0 }}>
                       <Each of={quickKeys} key={(k) => k}>
                         {(qk) => (
                           <ChipButton
@@ -1758,11 +1830,25 @@ export function ModulesScreen(props: { store: AppStore }) {
                     <View
                       style={{
                         flexDirection: terminal ? "column" : "row",
+                        flexWrap: terminal ? "nowrap" : "wrap",
                         alignItems: terminal ? "stretch" : "flex-end",
                         gap: 6,
+                        minWidth: 0,
                       }}
                     >
-                      <View style={{ width: terminal ? "100%" : 170 }}>
+                      <View
+                        style={
+                          terminal
+                            ? { width: "100%", minWidth: 0 }
+                            : {
+                                flexGrow: 1,
+                                flexShrink: 1,
+                                flexBasis: 140,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                              }
+                        }
+                      >
                         <FieldInput
                           label="Condition Key"
                           value={rule().newCondKey}
@@ -1772,7 +1858,20 @@ export function ModulesScreen(props: { store: AppStore }) {
                           }
                         />
                       </View>
-                      <View style={{ flex: 1 }}>
+                      <View
+                        style={
+                          terminal
+                            ? { width: "100%", minWidth: 0, overflow: "hidden" }
+                            : {
+                                flexGrow: 3,
+                                flexShrink: 1,
+                                flexBasis: 200,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                                overflow: "hidden",
+                              }
+                        }
+                      >
                         <FieldInput
                           label={
                             LINE_LIST_CONDITION_KEYS[rule().newCondKey.trim()]
@@ -1817,7 +1916,15 @@ export function ModulesScreen(props: { store: AppStore }) {
   }
 
   const kindTabsBar = (
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+    <View
+      style={{
+        flexDirection: "row",
+        flexWrap: "wrap",
+        alignItems: "center",
+        gap: 6,
+        minWidth: 0,
+      }}
+    >
       <Each of={MODULE_KINDS} key={(k) => k}>
         {(kind) => {
           const count = () => store.modules().filter((m) => m.kind === kind()).length;
@@ -1854,9 +1961,18 @@ export function ModulesScreen(props: { store: AppStore }) {
       <If when={showNewForm()}>
         <View
           class="bg-muted/40 border border-border rounded"
-          style={{ padding: 8, gap: 8, marginBottom: 8 }}
+          style={{
+            padding: terminal ? 6 : 8,
+            gap: 8,
+            marginBottom: 8,
+            minWidth: 0,
+            overflow: "hidden",
+          }}
         >
-          <Text class="text-foreground font-semibold">
+          <Text
+            class="text-foreground font-semibold"
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
             {`New ${KIND_META[activeKind()].label} Module`}
           </Text>
           <FieldInput
@@ -1878,7 +1994,15 @@ export function ModulesScreen(props: { store: AppStore }) {
             placeholder="Optional notes"
             onChange={(v) => newModNotes.set(v)}
           />
-          <View style={{ flexDirection: "row", gap: 6 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 6,
+              minWidth: 0,
+            }}
+          >
             <ActionButton
               label="Create Module"
               variant="primary"
@@ -1899,6 +2023,7 @@ export function ModulesScreen(props: { store: AppStore }) {
           flexDirection: terminal ? "row" : "column",
           flexWrap: terminal ? "wrap" : "nowrap",
           gap: 6,
+          minWidth: 0,
         }}
       >
         <Each of={modulesForKind()} key={(m) => `${m.kind}/${m.id}`}>
@@ -1915,7 +2040,12 @@ export function ModulesScreen(props: { store: AppStore }) {
                   padding: terminal ? 6 : 10,
                   gap: 3,
                   cursor: "pointer",
-                  minWidth: terminal ? 140 : undefined,
+                  minWidth: 0,
+                  maxWidth: "100%",
+                  overflow: "hidden",
+                  ...(terminal
+                    ? { flexGrow: 1, flexShrink: 1, flexBasis: 140 }
+                    : {}),
                 }}
                 onPress={() => requestSelectModule(mod())}
                 testID={`module-item-${mod().kind}-${mod().id}`}
@@ -1923,17 +2053,33 @@ export function ModulesScreen(props: { store: AppStore }) {
                 <View
                   style={{
                     flexDirection: "row",
+                    flexWrap: "wrap",
                     justifyContent: "space-between",
                     alignItems: "center",
                     gap: 4,
+                    minWidth: 0,
                   }}
                 >
-                  <Text class="text-foreground font-semibold">{mod().name}</Text>
+                  <Text
+                    class="text-foreground font-semibold"
+                    style={{
+                      flexGrow: 1,
+                      flexShrink: 1,
+                      flexBasis: 80,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
+                    {mod().name}
+                  </Text>
                   <If when={isSelected() && isDirty()}>
                     <StatusBadge label="Unsaved" tone="warn" />
                   </If>
                 </View>
-                <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                <Text
+                  class="text-muted-foreground"
+                  style={{ fontSize: 12, flexShrink: 1, minWidth: 0 }}
+                >
                   {mod().id}
                 </Text>
               </View>
@@ -1942,7 +2088,10 @@ export function ModulesScreen(props: { store: AppStore }) {
         </Each>
 
         <If when={modulesForKind().length === 0}>
-          <Text class="text-muted-foreground">
+          <Text
+            class="text-muted-foreground"
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
             No modules of this kind yet. Create one above.
           </Text>
         </If>
@@ -1952,22 +2101,44 @@ export function ModulesScreen(props: { store: AppStore }) {
 
   function renderStructuredBody() {
     return (
-      <View style={{ gap: 12 }}>
+      <View style={{ gap: 12, minWidth: 0 }}>
         <If when={rawCommentsWarning()}>
           {(warnText) => (
             <View
               class="bg-muted/40 border border-border rounded"
-              style={{ padding: 8 }}
+              style={{ padding: terminal ? 6 : 8, minWidth: 0, overflow: "hidden" }}
             >
-              <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+              <Text
+                class="text-muted-foreground"
+                style={{ fontSize: 12, flexShrink: 1, minWidth: 0 }}
+              >
                 {warnText()}
               </Text>
             </View>
           )}
         </If>
 
-        <View style={{ flexDirection: terminal ? "column" : "row", gap: 10 }}>
-          <View style={{ flex: 1 }}>
+        <View
+          style={{
+            flexDirection: terminal ? "column" : "row",
+            flexWrap: terminal ? "nowrap" : "wrap",
+            gap: 10,
+            minWidth: 0,
+          }}
+        >
+          <View
+            style={
+              terminal
+                ? { width: "100%", minWidth: 0 }
+                : {
+                    flexGrow: 1,
+                    flexShrink: 1,
+                    flexBasis: 180,
+                    minWidth: 0,
+                    maxWidth: "100%",
+                  }
+            }
+          >
             <FieldInput
               label="Module Name"
               value={draftName()}
@@ -1975,7 +2146,19 @@ export function ModulesScreen(props: { store: AppStore }) {
               testId="input-module-name"
             />
           </View>
-          <View style={{ flex: 1 }}>
+          <View
+            style={
+              terminal
+                ? { width: "100%", minWidth: 0 }
+                : {
+                    flexGrow: 1,
+                    flexShrink: 1,
+                    flexBasis: 180,
+                    minWidth: 0,
+                    maxWidth: "100%",
+                  }
+            }
+          >
             <FieldInput
               label="Notes"
               value={draftNotes()}
@@ -1987,10 +2170,10 @@ export function ModulesScreen(props: { store: AppStore }) {
 
         {/* ==================== INGRESS ==================== */}
         <If when={activeKind() === "ingress"}>
-          <View style={{ gap: 12 }}>
-            <View style={{ gap: 6 }}>
+          <View style={{ gap: 12, minWidth: 0 }}>
+            <View style={{ gap: 6, minWidth: 0 }}>
               <Text class="text-foreground font-semibold">Quick-Add Inbound Presets</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, minWidth: 0 }}>
                 <ActionButton
                   label="+ Mixed 7890"
                   variant="secondary"
@@ -2016,7 +2199,7 @@ export function ModulesScreen(props: { store: AppStore }) {
               </View>
             </View>
 
-            <View style={{ gap: 6 }}>
+            <View style={{ gap: 6, minWidth: 0 }}>
               <Text class="text-foreground font-semibold">
                 {`Inbounds (${draftInbounds().length})`}
               </Text>
@@ -2034,7 +2217,12 @@ export function ModulesScreen(props: { store: AppStore }) {
                   return (
                     <View
                       class="border border-border rounded bg-card"
-                      style={{ padding: terminal ? 6 : 10, gap: 8 }}
+                      style={{
+                        padding: terminal ? 6 : 10,
+                        gap: 8,
+                        minWidth: 0,
+                        overflow: "hidden",
+                      }}
                     >
                       <View
                         style={{
@@ -2043,11 +2231,25 @@ export function ModulesScreen(props: { store: AppStore }) {
                           alignItems: "center",
                           flexWrap: "wrap",
                           gap: 6,
+                          minWidth: 0,
                         }}
                       >
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            gap: 6,
+                            flexShrink: 1,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }}
+                        >
                           <StatusBadge label={ty()} tone={isTun() ? "warn" : "accent"} />
-                          <Text class="text-foreground font-semibold">
+                          <Text
+                            class="text-foreground font-semibold"
+                            style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                          >
                             {String(ib().tag ?? "(untagged)")}
                           </Text>
                         </View>
@@ -2063,22 +2265,65 @@ export function ModulesScreen(props: { store: AppStore }) {
                       <If
                         when={isTun()}
                         else={
-                          <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                            <View style={{ flex: 1 }}>
+                          <View
+                            style={{
+                              flexDirection: terminal ? "column" : "row",
+                              flexWrap: terminal ? "nowrap" : "wrap",
+                              gap: 8,
+                              minWidth: 0,
+                            }}
+                          >
+                            <View
+                              style={
+                                terminal
+                                  ? { width: "100%", minWidth: 0 }
+                                  : {
+                                      flexGrow: 1,
+                                      flexShrink: 1,
+                                      flexBasis: 140,
+                                      minWidth: 0,
+                                      maxWidth: "100%",
+                                    }
+                              }
+                            >
                               <FieldInput
                                 label="Tag"
                                 value={String(ib().tag ?? "")}
                                 onChange={(v) => updateInbound({ tag: v })}
                               />
                             </View>
-                            <View style={{ flex: 1 }}>
+                            <View
+                              style={
+                                terminal
+                                  ? { width: "100%", minWidth: 0 }
+                                  : {
+                                      flexGrow: 1,
+                                      flexShrink: 1,
+                                      flexBasis: 140,
+                                      minWidth: 0,
+                                      maxWidth: "100%",
+                                    }
+                              }
+                            >
                               <FieldInput
                                 label="Listen"
                                 value={String(ib().listen ?? "127.0.0.1")}
                                 onChange={(v) => updateInbound({ listen: v })}
                               />
                             </View>
-                            <View style={{ width: terminal ? "100%" : 120 }}>
+                            <View
+                              style={
+                                terminal
+                                  ? { width: "100%", minWidth: 0 }
+                                  : {
+                                      flexGrow: 1,
+                                      flexShrink: 1,
+                                      flexBasis: 100,
+                                      minWidth: 0,
+                                      maxWidth: "100%",
+                                    }
+                              }
+                            >
                               <FieldInput
                                 label="Port"
                                 value={String(ib().listen_port ?? "")}
@@ -2096,16 +2341,47 @@ export function ModulesScreen(props: { store: AppStore }) {
                           </View>
                         }
                       >
-                        <View style={{ gap: 8 }}>
-                          <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                            <View style={{ flex: 1 }}>
+                        <View style={{ gap: 8, minWidth: 0 }}>
+                          <View
+                            style={{
+                              flexDirection: terminal ? "column" : "row",
+                              flexWrap: terminal ? "nowrap" : "wrap",
+                              gap: 8,
+                              minWidth: 0,
+                            }}
+                          >
+                            <View
+                              style={
+                                terminal
+                                  ? { width: "100%", minWidth: 0 }
+                                  : {
+                                      flexGrow: 1,
+                                      flexShrink: 1,
+                                      flexBasis: 150,
+                                      minWidth: 0,
+                                      maxWidth: "100%",
+                                    }
+                              }
+                            >
                               <FieldInput
                                 label="Tag"
                                 value={String(ib().tag ?? "tun-in")}
                                 onChange={(v) => updateInbound({ tag: v })}
                               />
                             </View>
-                            <View style={{ flex: 1 }}>
+                            <View
+                              style={
+                                terminal
+                                  ? { width: "100%", minWidth: 0 }
+                                  : {
+                                      flexGrow: 1,
+                                      flexShrink: 1,
+                                      flexBasis: 150,
+                                      minWidth: 0,
+                                      maxWidth: "100%",
+                                    }
+                              }
+                            >
                               <FieldInput
                                 label="Interface Name"
                                 value={String(ib().interface_name ?? "sbx0")}
@@ -2135,22 +2411,61 @@ export function ModulesScreen(props: { store: AppStore }) {
               </Each>
             </View>
 
-            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+            <View
+              class="border border-border rounded"
+              style={{
+                padding: terminal ? 6 : 10,
+                gap: 8,
+                minWidth: 0,
+                overflow: "hidden",
+              }}
+            >
               <Text class="text-foreground font-semibold">System Proxy Intent</Text>
               <FieldSwitch
                 label="Enable OS System Proxy on Start / Reload"
                 checked={draftProxyEnabled()}
                 onChange={(checked) => draftProxyEnabled.set(checked)}
               />
-              <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                <View style={{ flex: 1 }}>
+              <View
+                style={{
+                  flexDirection: terminal ? "column" : "row",
+                  flexWrap: terminal ? "nowrap" : "wrap",
+                  gap: 8,
+                  minWidth: 0,
+                }}
+              >
+                <View
+                  style={
+                    terminal
+                      ? { width: "100%", minWidth: 0 }
+                      : {
+                          flexGrow: 2,
+                          flexShrink: 1,
+                          flexBasis: 160,
+                          minWidth: 0,
+                          maxWidth: "100%",
+                        }
+                  }
+                >
                   <FieldInput
                     label="Host"
                     value={draftProxyHost()}
                     onChange={(v) => draftProxyHost.set(v)}
                   />
                 </View>
-                <View style={{ width: terminal ? "100%" : 130 }}>
+                <View
+                  style={
+                    terminal
+                      ? { width: "100%", minWidth: 0 }
+                      : {
+                          flexGrow: 1,
+                          flexShrink: 1,
+                          flexBasis: 110,
+                          minWidth: 0,
+                          maxWidth: "100%",
+                        }
+                  }
+                >
                   <FieldInput
                     label="Port"
                     value={draftProxyPort()}
@@ -2169,7 +2484,7 @@ export function ModulesScreen(props: { store: AppStore }) {
 
         {/* ==================== GROUPS ==================== */}
         <If when={activeKind() === "groups"}>
-          <View style={{ gap: 12 }}>
+          <View style={{ gap: 12, minWidth: 0 }}>
             <View
               style={{
                 flexDirection: "row",
@@ -2177,9 +2492,13 @@ export function ModulesScreen(props: { store: AppStore }) {
                 alignItems: "center",
                 flexWrap: "wrap",
                 gap: 6,
+                minWidth: 0,
               }}
             >
-              <Text class="text-foreground font-semibold">
+              <Text
+                class="text-foreground font-semibold"
+                style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+              >
                 {`Group Specs (${draftGroups().length})`}
               </Text>
               <ActionButton
@@ -2225,7 +2544,12 @@ export function ModulesScreen(props: { store: AppStore }) {
                 return (
                   <View
                     class="border border-border rounded bg-card"
-                    style={{ padding: terminal ? 6 : 10, gap: 8 }}
+                    style={{
+                      padding: terminal ? 6 : 10,
+                      gap: 8,
+                      minWidth: 0,
+                      overflow: "hidden",
+                    }}
                   >
                     <View
                       style={{
@@ -2234,14 +2558,28 @@ export function ModulesScreen(props: { store: AppStore }) {
                         alignItems: "center",
                         flexWrap: "wrap",
                         gap: 6,
+                        minWidth: 0,
                       }}
                     >
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: 6,
+                          flexShrink: 1,
+                          minWidth: 0,
+                          maxWidth: "100%",
+                        }}
+                      >
                         <StatusBadge
                           label={grp().kind}
                           tone={grp().kind === "selector" ? "accent" : "ok"}
                         />
-                        <Text class="text-foreground font-semibold">
+                        <Text
+                          class="text-foreground font-semibold"
+                          style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                        >
                           {grp().tag || "(untagged)"}
                         </Text>
                       </View>
@@ -2254,19 +2592,52 @@ export function ModulesScreen(props: { store: AppStore }) {
                       />
                     </View>
 
-                    <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                      <View style={{ flex: 1 }}>
+                    <View
+                      style={{
+                        flexDirection: terminal ? "column" : "row",
+                        flexWrap: terminal ? "nowrap" : "wrap",
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                    >
+                      <View
+                        style={
+                          terminal
+                            ? { width: "100%", minWidth: 0 }
+                            : {
+                                flexGrow: 1,
+                                flexShrink: 1,
+                                flexBasis: 160,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                              }
+                        }
+                      >
                         <FieldInput
                           label="Group Tag"
                           value={grp().tag}
                           onChange={(v) => updateGroup((p) => ({ ...p, tag: v }))}
                         />
                       </View>
-                      <View style={{ gap: 4 }}>
+                      <View
+                        style={{
+                          gap: 4,
+                          flexShrink: 1,
+                          minWidth: 0,
+                          maxWidth: "100%",
+                        }}
+                      >
                         <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
                           Kind
                         </Text>
-                        <View style={{ flexDirection: "row", gap: 6 }}>
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            flexWrap: "wrap",
+                            gap: 6,
+                            minWidth: 0,
+                          }}
+                        >
                           <ChipButton
                             label="selector"
                             active={grp().kind === "selector"}
@@ -2288,8 +2659,27 @@ export function ModulesScreen(props: { store: AppStore }) {
                       onChange={(v) => updateGroup((p) => ({ ...p, explicitMembersText: v }))}
                     />
 
-                    <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                      <View style={{ flex: 1 }}>
+                    <View
+                      style={{
+                        flexDirection: terminal ? "column" : "row",
+                        flexWrap: terminal ? "nowrap" : "wrap",
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                    >
+                      <View
+                        style={
+                          terminal
+                            ? { width: "100%", minWidth: 0 }
+                            : {
+                                flexGrow: 1,
+                                flexShrink: 1,
+                                flexBasis: 160,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                              }
+                        }
+                      >
                         <FieldInput
                           label="Default Member"
                           value={grp().defaultTag}
@@ -2297,7 +2687,19 @@ export function ModulesScreen(props: { store: AppStore }) {
                           onChange={(v) => updateGroup((p) => ({ ...p, defaultTag: v }))}
                         />
                       </View>
-                      <View style={{ flex: 1 }}>
+                      <View
+                        style={
+                          terminal
+                            ? { width: "100%", minWidth: 0 }
+                            : {
+                                flexGrow: 1,
+                                flexShrink: 1,
+                                flexBasis: 160,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                              }
+                        }
+                      >
                         <FieldInput
                           label="Empty Fallback"
                           value={grp().emptyFallback}
@@ -2308,8 +2710,27 @@ export function ModulesScreen(props: { store: AppStore }) {
                     </View>
 
                     <If when={grp().kind === "url_test"}>
-                      <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                        <View style={{ flex: 2 }}>
+                      <View
+                        style={{
+                          flexDirection: terminal ? "column" : "row",
+                          flexWrap: terminal ? "nowrap" : "wrap",
+                          gap: 8,
+                          minWidth: 0,
+                        }}
+                      >
+                        <View
+                          style={
+                            terminal
+                              ? { width: "100%", minWidth: 0 }
+                              : {
+                                  flexGrow: 2,
+                                  flexShrink: 1,
+                                  flexBasis: 220,
+                                  minWidth: 0,
+                                  maxWidth: "100%",
+                                }
+                          }
+                        >
                           <FieldInput
                             label="Probe URL"
                             value={grp().url}
@@ -2317,7 +2738,19 @@ export function ModulesScreen(props: { store: AppStore }) {
                             onChange={(v) => updateGroup((p) => ({ ...p, url: v }))}
                           />
                         </View>
-                        <View style={{ flex: 1 }}>
+                        <View
+                          style={
+                            terminal
+                              ? { width: "100%", minWidth: 0 }
+                              : {
+                                  flexGrow: 1,
+                                  flexShrink: 1,
+                                  flexBasis: 120,
+                                  minWidth: 0,
+                                  maxWidth: "100%",
+                                }
+                          }
+                        >
                           <FieldInput
                             label="Interval"
                             value={grp().interval}
@@ -2325,7 +2758,19 @@ export function ModulesScreen(props: { store: AppStore }) {
                             onChange={(v) => updateGroup((p) => ({ ...p, interval: v }))}
                           />
                         </View>
-                        <View style={{ flex: 1 }}>
+                        <View
+                          style={
+                            terminal
+                              ? { width: "100%", minWidth: 0 }
+                              : {
+                                  flexGrow: 1,
+                                  flexShrink: 1,
+                                  flexBasis: 120,
+                                  minWidth: 0,
+                                  maxWidth: "100%",
+                                }
+                          }
+                        >
                           <FieldInput
                             label="Tolerance (ms)"
                             value={grp().toleranceText}
@@ -2336,15 +2781,21 @@ export function ModulesScreen(props: { store: AppStore }) {
                       </View>
                     </If>
 
-                    <View style={{ gap: 6 }}>
+                    <View style={{ gap: 6, minWidth: 0 }}>
                       <View
                         style={{
                           flexDirection: "row",
+                          flexWrap: "wrap",
                           justifyContent: "space-between",
                           alignItems: "center",
+                          gap: 6,
+                          minWidth: 0,
                         }}
                       >
-                        <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
+                        <Text
+                          class="text-muted-foreground font-semibold"
+                          style={{ fontSize: 12, flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                        >
                           {`NodeFilters (${grp().filters.length})`}
                         </Text>
                         <ActionButton
@@ -2383,16 +2834,32 @@ export function ModulesScreen(props: { store: AppStore }) {
                           return (
                             <View
                               class="bg-muted/20 border border-border rounded"
-                              style={{ padding: 8, gap: 6 }}
+                              style={{
+                                padding: terminal ? 6 : 8,
+                                gap: 6,
+                                minWidth: 0,
+                                overflow: "hidden",
+                              }}
                             >
                               <View
                                 style={{
                                   flexDirection: "row",
+                                  flexWrap: "wrap",
                                   justifyContent: "space-between",
                                   alignItems: "center",
+                                  gap: 6,
+                                  minWidth: 0,
                                 }}
                               >
-                                <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                                <Text
+                                  class="text-muted-foreground"
+                                  style={{
+                                    fontSize: 12,
+                                    flexShrink: 1,
+                                    minWidth: 0,
+                                    maxWidth: "100%",
+                                  }}
+                                >
                                   {`Filter #${fIdx() + 1} (empty Sources = match all attached)`}
                                 </Text>
                                 <ActionButton
@@ -2407,7 +2874,14 @@ export function ModulesScreen(props: { store: AppStore }) {
                                 />
                               </View>
 
-                              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  flexWrap: "wrap",
+                                  gap: 4,
+                                  minWidth: 0,
+                                }}
+                              >
                                 <Each of={store.sources()} key={(s) => s.source.id}>
                                   {(srcEntry) => (
                                     <ChipButton
@@ -2436,8 +2910,27 @@ export function ModulesScreen(props: { store: AppStore }) {
                                 }
                               />
 
-                              <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                                <View style={{ flex: 1 }}>
+                              <View
+                                style={{
+                                  flexDirection: terminal ? "column" : "row",
+                                  flexWrap: terminal ? "nowrap" : "wrap",
+                                  gap: 8,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <View
+                                  style={
+                                    terminal
+                                      ? { width: "100%", minWidth: 0 }
+                                      : {
+                                          flexGrow: 1,
+                                          flexShrink: 1,
+                                          flexBasis: 160,
+                                          minWidth: 0,
+                                          maxWidth: "100%",
+                                        }
+                                  }
+                                >
                                   <FieldInput
                                     label="Include Regex"
                                     value={flt().includeRegex}
@@ -2447,7 +2940,19 @@ export function ModulesScreen(props: { store: AppStore }) {
                                     }
                                   />
                                 </View>
-                                <View style={{ flex: 1 }}>
+                                <View
+                                  style={
+                                    terminal
+                                      ? { width: "100%", minWidth: 0 }
+                                      : {
+                                          flexGrow: 1,
+                                          flexShrink: 1,
+                                          flexBasis: 160,
+                                          minWidth: 0,
+                                          maxWidth: "100%",
+                                        }
+                                  }
+                                >
                                   <FieldInput
                                     label="Exclude Regex"
                                     value={flt().excludeRegex}
@@ -2487,9 +2992,13 @@ export function ModulesScreen(props: { store: AppStore }) {
                 alignItems: "center",
                 flexWrap: "wrap",
                 gap: 6,
+                minWidth: 0,
               }}
             >
-              <Text class="text-foreground font-semibold">
+              <Text
+                class="text-foreground font-semibold"
+                style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+              >
                 {`Detour Bindings (${draftDetours().length})`}
               </Text>
               <ActionButton
@@ -2523,16 +3032,27 @@ export function ModulesScreen(props: { store: AppStore }) {
                 return (
                   <View
                     class="border border-border rounded bg-card"
-                    style={{ padding: terminal ? 6 : 10, gap: 8 }}
+                    style={{
+                      padding: terminal ? 6 : 10,
+                      gap: 8,
+                      minWidth: 0,
+                      overflow: "hidden",
+                    }}
                   >
                     <View
                       style={{
                         flexDirection: "row",
+                        flexWrap: "wrap",
                         justifyContent: "space-between",
                         alignItems: "center",
+                        gap: 6,
+                        minWidth: 0,
                       }}
                     >
-                      <Text class="text-foreground font-semibold">
+                      <Text
+                        class="text-foreground font-semibold"
+                        style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                      >
                         {`Detour Binding: ${binding().id || `#${bIdx() + 1}`}`}
                       </Text>
                       <ActionButton
@@ -2544,15 +3064,46 @@ export function ModulesScreen(props: { store: AppStore }) {
                       />
                     </View>
 
-                    <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                      <View style={{ flex: 1 }}>
+                    <View
+                      style={{
+                        flexDirection: terminal ? "column" : "row",
+                        flexWrap: terminal ? "nowrap" : "wrap",
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                    >
+                      <View
+                        style={
+                          terminal
+                            ? { width: "100%", minWidth: 0 }
+                            : {
+                                flexGrow: 1,
+                                flexShrink: 1,
+                                flexBasis: 160,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                              }
+                        }
+                      >
                         <FieldInput
                           label="Binding ID"
                           value={binding().id}
                           onChange={(v) => updateBinding((p) => ({ ...p, id: v }))}
                         />
                       </View>
-                      <View style={{ flex: 1 }}>
+                      <View
+                        style={
+                          terminal
+                            ? { width: "100%", minWidth: 0 }
+                            : {
+                                flexGrow: 1,
+                                flexShrink: 1,
+                                flexBasis: 160,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                              }
+                        }
+                      >
                         <FieldInput
                           label="Upstream Detour Tag"
                           value={binding().detour}
@@ -2562,11 +3113,18 @@ export function ModulesScreen(props: { store: AppStore }) {
                       </View>
                     </View>
 
-                    <View style={{ gap: 4 }}>
+                    <View style={{ gap: 4, minWidth: 0 }}>
                       <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
                         Target Sources
                       </Text>
-                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          gap: 4,
+                          minWidth: 0,
+                        }}
+                      >
                         <Each of={store.sources()} key={(s) => s.source.id}>
                           {(srcEntry) => (
                             <ChipButton
@@ -2587,8 +3145,27 @@ export function ModulesScreen(props: { store: AppStore }) {
                       </View>
                     </View>
 
-                    <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                      <View style={{ flex: 1 }}>
+                    <View
+                      style={{
+                        flexDirection: terminal ? "column" : "row",
+                        flexWrap: terminal ? "nowrap" : "wrap",
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                    >
+                      <View
+                        style={
+                          terminal
+                            ? { width: "100%", minWidth: 0 }
+                            : {
+                                flexGrow: 1,
+                                flexShrink: 1,
+                                flexBasis: 160,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                              }
+                        }
+                      >
                         <FieldInput
                           label="Target Tags (CSV)"
                           value={binding().targetTagsText}
@@ -2596,7 +3173,19 @@ export function ModulesScreen(props: { store: AppStore }) {
                           onChange={(v) => updateBinding((p) => ({ ...p, targetTagsText: v }))}
                         />
                       </View>
-                      <View style={{ flex: 1 }}>
+                      <View
+                        style={
+                          terminal
+                            ? { width: "100%", minWidth: 0 }
+                            : {
+                                flexGrow: 1,
+                                flexShrink: 1,
+                                flexBasis: 160,
+                                minWidth: 0,
+                                maxWidth: "100%",
+                              }
+                        }
+                      >
                         <FieldInput
                           label="Include Regex"
                           value={binding().includeRegex}
@@ -2611,7 +3200,15 @@ export function ModulesScreen(props: { store: AppStore }) {
             </Each>
 
             {/* Extra outbounds / endpoints summary */}
-            <View class="border border-border rounded" style={{ padding: 10, gap: 6 }}>
+            <View
+              class="border border-border rounded"
+              style={{
+                padding: terminal ? 6 : 10,
+                gap: 6,
+                minWidth: 0,
+                overflow: "hidden",
+              }}
+            >
               <View
                 style={{
                   flexDirection: "row",
@@ -2619,12 +3216,26 @@ export function ModulesScreen(props: { store: AppStore }) {
                   alignItems: "center",
                   flexWrap: "wrap",
                   gap: 6,
+                  minWidth: 0,
                 }}
               >
-                <Text class="text-foreground font-semibold">
+                <Text
+                  class="text-foreground font-semibold"
+                  style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                >
                   Extra Outbounds & Endpoints
                 </Text>
-                <View style={{ flexDirection: "row", gap: 6 }}>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    gap: 6,
+                    flexShrink: 1,
+                    minWidth: 0,
+                    maxWidth: "100%",
+                  }}
+                >
                   <If
                     when={!draftExtraOutbounds().some((o) => String(o.tag ?? "") === "direct")}
                   >
@@ -2674,7 +3285,7 @@ export function ModulesScreen(props: { store: AppStore }) {
 
         {/* ==================== ROUTING ==================== */}
         <If when={activeKind() === "routing"}>
-          <View style={{ gap: 12 }}>
+          <View style={{ gap: 12, minWidth: 0 }}>
             <FieldInput
               label="Final Outbound"
               value={draftFinalOutbound()}
@@ -2685,7 +3296,15 @@ export function ModulesScreen(props: { store: AppStore }) {
 
             {renderPipelineRulesEditor(draftRouteRules, false)}
 
-            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+            <View
+              class="border border-border rounded"
+              style={{
+                padding: terminal ? 6 : 10,
+                gap: 8,
+                minWidth: 0,
+                overflow: "hidden",
+              }}
+            >
               <Text class="text-foreground font-semibold">
                 {`Rule Sets (${draftRuleSets().length})`}
               </Text>
@@ -2695,25 +3314,53 @@ export function ModulesScreen(props: { store: AppStore }) {
                   <View
                     class="bg-card border border-border rounded"
                     style={{
-                      padding: 8,
+                      padding: terminal ? 6 : 8,
                       flexDirection: "row",
                       justifyContent: "space-between",
                       alignItems: "center",
                       flexWrap: "wrap",
                       gap: 6,
+                      minWidth: 0,
+                      overflow: "hidden",
                     }}
                   >
-                    <View style={{ gap: 2 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <View
+                      style={{
+                        gap: 2,
+                        flexGrow: 1,
+                        flexShrink: 1,
+                        flexBasis: 160,
+                        minWidth: 0,
+                        maxWidth: "100%",
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: 6,
+                          minWidth: 0,
+                        }}
+                      >
                         <StatusBadge label={String(rs().type ?? "remote")} tone="accent" />
                         <StatusBadge label={String(rs().format ?? "binary")} tone="muted" />
-                        <Text class="text-foreground font-semibold">
+                        <Text
+                          class="text-foreground font-semibold"
+                          style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                        >
                           {String(rs().tag ?? "(untagged)")}
                         </Text>
                       </View>
                       <Text
                         class="text-muted-foreground"
-                        style={{ fontFamily: "monospace", fontSize: 12 }}
+                        style={{
+                          fontFamily: "monospace",
+                          fontSize: 12,
+                          flexShrink: 1,
+                          minWidth: 0,
+                          maxWidth: "100%",
+                        }}
                       >
                         {String(rs().url ?? rs().path ?? "")}
                         {rs().http_client ? ` [http_client=${String(rs().http_client)}]` : ""}
@@ -2730,12 +3377,34 @@ export function ModulesScreen(props: { store: AppStore }) {
                 )}
               </Each>
 
-              <View class="bg-muted/20 border border-border rounded" style={{ padding: 8, gap: 8 }}>
+              <View
+                class="bg-muted/20 border border-border rounded"
+                style={{ padding: terminal ? 6 : 8, gap: 8, minWidth: 0, overflow: "hidden" }}
+              >
                 <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
                   Add Rule Set
                 </Text>
-                <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                  <View style={{ flex: 1 }}>
+                <View
+                  style={{
+                    flexDirection: terminal ? "column" : "row",
+                    flexWrap: terminal ? "nowrap" : "wrap",
+                    gap: 8,
+                    minWidth: 0,
+                  }}
+                >
+                  <View
+                    style={
+                      terminal
+                        ? { width: "100%", minWidth: 0 }
+                        : {
+                            flexGrow: 1,
+                            flexShrink: 1,
+                            flexBasis: 160,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }
+                    }
+                  >
                     <FieldInput
                       label="Tag"
                       value={newRsTag()}
@@ -2743,11 +3412,25 @@ export function ModulesScreen(props: { store: AppStore }) {
                       onChange={(v) => newRsTag.set(v)}
                     />
                   </View>
-                  <View style={{ gap: 4 }}>
+                  <View
+                    style={{
+                      gap: 4,
+                      flexShrink: 1,
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
                     <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
                       Type & Format
                     </Text>
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        flexWrap: "wrap",
+                        gap: 4,
+                        minWidth: 0,
+                      }}
+                    >
                       <ChipButton
                         label="remote"
                         active={newRsType() === "remote"}
@@ -2822,7 +3505,7 @@ export function ModulesScreen(props: { store: AppStore }) {
 
         {/* ==================== DNS ==================== */}
         <If when={activeKind() === "dns"}>
-          <View style={{ gap: 12 }}>
+          <View style={{ gap: 12, minWidth: 0 }}>
             <FieldInput
               label="Final DNS Server"
               value={draftFinalServer()}
@@ -2831,7 +3514,15 @@ export function ModulesScreen(props: { store: AppStore }) {
               testId="input-dns-final"
             />
 
-            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+            <View
+              class="border border-border rounded"
+              style={{
+                padding: terminal ? 6 : 10,
+                gap: 8,
+                minWidth: 0,
+                overflow: "hidden",
+              }}
+            >
               <Text class="text-foreground font-semibold">
                 {`Typed DNS Servers (${draftDnsServers().length})`}
               </Text>
@@ -2841,12 +3532,14 @@ export function ModulesScreen(props: { store: AppStore }) {
                   <View
                     class="bg-card border border-border rounded"
                     style={{
-                      padding: 8,
+                      padding: terminal ? 6 : 8,
                       flexDirection: "row",
                       justifyContent: "space-between",
                       alignItems: "center",
                       flexWrap: "wrap",
                       gap: 6,
+                      minWidth: 0,
+                      overflow: "hidden",
                     }}
                   >
                     <View
@@ -2855,16 +3548,30 @@ export function ModulesScreen(props: { store: AppStore }) {
                         alignItems: "center",
                         flexWrap: "wrap",
                         gap: 6,
+                        flexGrow: 1,
+                        flexShrink: 1,
+                        flexBasis: 160,
+                        minWidth: 0,
+                        maxWidth: "100%",
                       }}
                     >
                       <StatusBadge label={String(srv().type ?? "unknown")} tone="accent" />
-                      <Text class="text-foreground font-semibold">
+                      <Text
+                        class="text-foreground font-semibold"
+                        style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                      >
                         {String(srv().tag ?? "(untagged)")}
                       </Text>
                       <If when={Boolean(srv().server)}>
                         <Text
                           class="text-muted-foreground"
-                          style={{ fontFamily: "monospace", fontSize: 12 }}
+                          style={{
+                            fontFamily: "monospace",
+                            fontSize: 12,
+                            flexShrink: 1,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }}
                         >
                           {String(srv().server)}
                         </Text>
@@ -2884,11 +3591,17 @@ export function ModulesScreen(props: { store: AppStore }) {
                 )}
               </Each>
 
-              <View class="bg-muted/20 border border-border rounded" style={{ padding: 8, gap: 8 }}>
-                <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
+              <View
+                class="bg-muted/20 border border-border rounded"
+                style={{ padding: terminal ? 6 : 8, gap: 8, minWidth: 0, overflow: "hidden" }}
+              >
+                <Text
+                  class="text-muted-foreground font-semibold"
+                  style={{ fontSize: 12, flexShrink: 1, minWidth: 0 }}
+                >
                   Add Typed DNS Server (sing-box &gt;= 1.14)
                 </Text>
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, minWidth: 0 }}>
                   <Each of={DNS_SERVER_TYPES} key={(t) => t}>
                     {(t) => (
                       <ChipButton
@@ -2899,8 +3612,27 @@ export function ModulesScreen(props: { store: AppStore }) {
                     )}
                   </Each>
                 </View>
-                <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                  <View style={{ flex: 1 }}>
+                <View
+                  style={{
+                    flexDirection: terminal ? "column" : "row",
+                    flexWrap: terminal ? "nowrap" : "wrap",
+                    gap: 8,
+                    minWidth: 0,
+                  }}
+                >
+                  <View
+                    style={
+                      terminal
+                        ? { width: "100%", minWidth: 0 }
+                        : {
+                            flexGrow: 1,
+                            flexShrink: 1,
+                            flexBasis: 140,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }
+                    }
+                  >
                     <FieldInput
                       label="Tag"
                       value={newDnsTag()}
@@ -2908,7 +3640,19 @@ export function ModulesScreen(props: { store: AppStore }) {
                       onChange={(v) => newDnsTag.set(v)}
                     />
                   </View>
-                  <View style={{ flex: 1 }}>
+                  <View
+                    style={
+                      terminal
+                        ? { width: "100%", minWidth: 0 }
+                        : {
+                            flexGrow: 2,
+                            flexShrink: 1,
+                            flexBasis: 200,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }
+                    }
+                  >
                     <FieldInput
                       label="Server (optional for local/dhcp/fakeip)"
                       value={newDnsServer()}
@@ -2916,7 +3660,19 @@ export function ModulesScreen(props: { store: AppStore }) {
                       onChange={(v) => newDnsServer.set(v)}
                     />
                   </View>
-                  <View style={{ flex: 1 }}>
+                  <View
+                    style={
+                      terminal
+                        ? { width: "100%", minWidth: 0 }
+                        : {
+                            flexGrow: 1,
+                            flexShrink: 1,
+                            flexBasis: 140,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }
+                    }
+                  >
                     <FieldInput
                       label="Detour (optional)"
                       value={newDnsDetour()}
@@ -2951,10 +3707,18 @@ export function ModulesScreen(props: { store: AppStore }) {
 
         {/* ==================== INFRA ==================== */}
         <If when={activeKind() === "infra"}>
-          <View style={{ gap: 12 }}>
-            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+          <View style={{ gap: 12, minWidth: 0 }}>
+            <View
+              class="border border-border rounded"
+              style={{
+                padding: terminal ? 6 : 10,
+                gap: 8,
+                minWidth: 0,
+                overflow: "hidden",
+              }}
+            >
               <Text class="text-foreground font-semibold">Logging</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, minWidth: 0 }}>
                 <Each of={LOG_LEVELS} key={(lvl) => lvl}>
                   {(lvl) => (
                     <ChipButton
@@ -2972,7 +3736,15 @@ export function ModulesScreen(props: { store: AppStore }) {
               />
             </View>
 
-            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+            <View
+              class="border border-border rounded"
+              style={{
+                padding: terminal ? 6 : 10,
+                gap: 8,
+                minWidth: 0,
+                overflow: "hidden",
+              }}
+            >
               <Text class="text-foreground font-semibold">NTP Time Sync</Text>
               <FieldSwitch
                 label="Enable NTP"
@@ -2980,15 +3752,46 @@ export function ModulesScreen(props: { store: AppStore }) {
                 onChange={(checked) => draftNtpEnabled.set(checked)}
               />
               <If when={draftNtpEnabled()}>
-                <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                  <View style={{ flex: 2 }}>
+                <View
+                  style={{
+                    flexDirection: terminal ? "column" : "row",
+                    flexWrap: terminal ? "nowrap" : "wrap",
+                    gap: 8,
+                    minWidth: 0,
+                  }}
+                >
+                  <View
+                    style={
+                      terminal
+                        ? { width: "100%", minWidth: 0 }
+                        : {
+                            flexGrow: 2,
+                            flexShrink: 1,
+                            flexBasis: 180,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }
+                    }
+                  >
                     <FieldInput
                       label="NTP Server"
                       value={draftNtpServer()}
                       onChange={(v) => draftNtpServer.set(v)}
                     />
                   </View>
-                  <View style={{ flex: 1 }}>
+                  <View
+                    style={
+                      terminal
+                        ? { width: "100%", minWidth: 0 }
+                        : {
+                            flexGrow: 1,
+                            flexShrink: 1,
+                            flexBasis: 100,
+                            minWidth: 0,
+                            maxWidth: "100%",
+                          }
+                    }
+                  >
                     <FieldInput
                       label="Port"
                       value={draftNtpPort()}
@@ -2999,9 +3802,17 @@ export function ModulesScreen(props: { store: AppStore }) {
               </If>
             </View>
 
-            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+            <View
+              class="border border-border rounded"
+              style={{
+                padding: terminal ? 6 : 10,
+                gap: 8,
+                minWidth: 0,
+                overflow: "hidden",
+              }}
+            >
               <Text class="text-foreground font-semibold">Certificate Store</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, minWidth: 0 }}>
                 <Each of={CERT_STORES} key={(st) => st}>
                   {(st) => (
                     <ChipButton
@@ -3014,7 +3825,15 @@ export function ModulesScreen(props: { store: AppStore }) {
               </View>
             </View>
 
-            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+            <View
+              class="border border-border rounded"
+              style={{
+                padding: terminal ? 6 : 10,
+                gap: 8,
+                minWidth: 0,
+                overflow: "hidden",
+              }}
+            >
               <Text class="text-foreground font-semibold">Cache File</Text>
               <FieldSwitch
                 label="Enable experimental.cache_file"
@@ -3031,15 +3850,31 @@ export function ModulesScreen(props: { store: AppStore }) {
               </If>
             </View>
 
-            <View class="border border-border rounded" style={{ padding: 10, gap: 6 }}>
+            <View
+              class="border border-border rounded"
+              style={{
+                padding: terminal ? 6 : 10,
+                gap: 6,
+                minWidth: 0,
+                overflow: "hidden",
+              }}
+            >
               <View
                 style={{
                   flexDirection: "row",
+                  flexWrap: "wrap",
                   justifyContent: "space-between",
                   alignItems: "center",
+                  gap: 6,
+                  minWidth: 0,
                 }}
               >
-                <Text class="text-foreground font-semibold">Advanced Infra Sections</Text>
+                <Text
+                  class="text-foreground font-semibold"
+                  style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                >
+                  Advanced Infra Sections
+                </Text>
                 <ActionButton
                   label="Edit Full JSONC"
                   variant="ghost"
@@ -3072,25 +3907,40 @@ export function ModulesScreen(props: { store: AppStore }) {
 
         {/* ==================== PATCH ==================== */}
         <If when={activeKind() === "patch"}>
-          <View style={{ gap: 12 }}>
-            <FieldInput
-              label="RFC 7396 Merge Patch (JSON Object)"
-              value={draftPatchMergeText()}
-              placeholder='{"log": {"level": "debug"}}'
-              onChange={(v) => draftPatchMergeText.set(v)}
-              multiline
-              testId="input-patch-merge"
-            />
+          <View style={{ gap: 12, minWidth: 0 }}>
+            <View
+              style={{
+                minWidth: 0,
+                width: "100%",
+                maxWidth: "100%",
+                overflow: "hidden",
+              }}
+            >
+              <FieldInput
+                label="RFC 7396 Merge Patch (JSON Object)"
+                value={draftPatchMergeText()}
+                placeholder='{"log": {"level": "debug"}}'
+                onChange={(v) => draftPatchMergeText.set(v)}
+                multiline
+                testId="input-patch-merge"
+              />
+            </View>
 
-            <View style={{ gap: 8 }}>
+            <View style={{ gap: 8, minWidth: 0 }}>
               <View
                 style={{
                   flexDirection: "row",
+                  flexWrap: "wrap",
                   justifyContent: "space-between",
                   alignItems: "center",
+                  gap: 6,
+                  minWidth: 0,
                 }}
               >
-                <Text class="text-foreground font-semibold">
+                <Text
+                  class="text-foreground font-semibold"
+                  style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                >
                   {`Array Patch Operations (${draftPatchOps().length})`}
                 </Text>
                 <ActionButton
@@ -3116,16 +3966,29 @@ export function ModulesScreen(props: { store: AppStore }) {
                   return (
                     <View
                       class="border border-border rounded bg-card"
-                      style={{ padding: 10, gap: 8 }}
+                      style={{
+                        padding: terminal ? 6 : 10,
+                        gap: 8,
+                        minWidth: 0,
+                        overflow: "hidden",
+                      }}
                     >
                       <View
                         style={{
                           flexDirection: "row",
+                          flexWrap: "wrap",
                           justifyContent: "space-between",
                           alignItems: "center",
+                          gap: 6,
+                          minWidth: 0,
                         }}
                       >
-                        <Text class="text-foreground font-semibold">{`Op #${idx() + 1}`}</Text>
+                        <Text
+                          class="text-foreground font-semibold"
+                          style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+                        >
+                          {`Op #${idx() + 1}`}
+                        </Text>
                         <ActionButton
                           label="Remove"
                           variant="danger"
@@ -3140,7 +4003,14 @@ export function ModulesScreen(props: { store: AppStore }) {
                         placeholder="/route/rules"
                         onChange={(v) => updateOp((p) => ({ ...p, pointer: v }))}
                       />
-                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          gap: 4,
+                          minWidth: 0,
+                        }}
+                      >
                         <Each of={ARRAY_PATCH_MODES} key={(m) => m}>
                           {(m) => (
                             <ChipButton
@@ -3151,13 +4021,22 @@ export function ModulesScreen(props: { store: AppStore }) {
                           )}
                         </Each>
                       </View>
-                      <FieldInput
-                        label="Items (JSON Array)"
-                        value={op().itemsText}
-                        placeholder='[{"domain": ["example.com"], "action": "reject"}]'
-                        onChange={(v) => updateOp((p) => ({ ...p, itemsText: v }))}
-                        multiline
-                      />
+                      <View
+                        style={{
+                          minWidth: 0,
+                          width: "100%",
+                          maxWidth: "100%",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <FieldInput
+                          label="Items (JSON Array)"
+                          value={op().itemsText}
+                          placeholder='[{"domain": ["example.com"], "action": "reject"}]'
+                          onChange={(v) => updateOp((p) => ({ ...p, itemsText: v }))}
+                          multiline
+                        />
+                      </View>
                     </View>
                   );
                 }}
@@ -3170,21 +4049,58 @@ export function ModulesScreen(props: { store: AppStore }) {
   }
 
   const editorPanel = (
-    <View style={{ flex: 1, gap: terminal ? 8 : 12 }}>
+    <View
+      style={
+        terminal
+          ? { width: "100%", minWidth: 0, maxWidth: "100%", gap: 8 }
+          : {
+              flexGrow: 999,
+              flexShrink: 1,
+              flexBasis: 420,
+              minWidth: 0,
+              maxWidth: "100%",
+              gap: 12,
+            }
+      }
+    >
       <If when={pendingSwitch()}>
         {(pending) => (
           <View
             testID="module-unsaved-confirm"
             class="bg-card border border-primary rounded"
-            style={{ padding: 10, gap: 8 }}
+            style={{
+              padding: terminal ? 6 : 10,
+              gap: 8,
+              minWidth: 0,
+              overflow: "hidden",
+            }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 6,
+                minWidth: 0,
+              }}
+            >
               <StatusBadge label="Unsaved Changes" tone="warn" />
-              <Text class="text-foreground font-semibold">
+              <Text
+                class="text-foreground font-semibold"
+                style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}
+              >
                 {`Module "${selectedModuleId()}" has unsaved edits. Save before switching?`}
               </Text>
             </View>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+              }}
+            >
               <ActionButton
                 label="Save & Switch"
                 variant="primary"
@@ -3217,9 +4133,15 @@ export function ModulesScreen(props: { store: AppStore }) {
         {(err) => (
           <View
             class="bg-destructive/15 border border-destructive rounded"
-            style={{ padding: 10 }}
+            style={{
+              padding: terminal ? 6 : 10,
+              minWidth: 0,
+              overflow: "hidden",
+            }}
           >
-            <Text class="text-destructive">{err()}</Text>
+            <Text class="text-destructive" style={{ flexShrink: 1, minWidth: 0 }}>
+              {err()}
+            </Text>
           </View>
         )}
       </If>
@@ -3232,7 +4154,12 @@ export function ModulesScreen(props: { store: AppStore }) {
                 ? "bg-muted/30 border border-border rounded"
                 : "bg-destructive/10 border border-destructive rounded"
             }
-            style={{ padding: 10, gap: 6 }}
+            style={{
+              padding: terminal ? 6 : 10,
+              gap: 6,
+              minWidth: 0,
+              overflow: "hidden",
+            }}
           >
             <View
               style={{
@@ -3241,6 +4168,7 @@ export function ModulesScreen(props: { store: AppStore }) {
                 alignItems: "center",
                 flexWrap: "wrap",
                 gap: 6,
+                minWidth: 0,
               }}
             >
               <View
@@ -3249,6 +4177,9 @@ export function ModulesScreen(props: { store: AppStore }) {
                   alignItems: "center",
                   flexWrap: "wrap",
                   gap: 6,
+                  flexShrink: 1,
+                  minWidth: 0,
+                  maxWidth: "100%",
                 }}
               >
                 <StatusBadge
@@ -3277,7 +4208,12 @@ export function ModulesScreen(props: { store: AppStore }) {
             <If when={!res().check.ok}>
               <Text
                 class="text-destructive"
-                style={{ fontFamily: "monospace", fontSize: 12 }}
+                style={{
+                  fontFamily: "monospace",
+                  fontSize: 12,
+                  flexShrink: 1,
+                  minWidth: 0,
+                }}
               >
                 {res().check.errorSummary || res().check.stderr}
               </Text>
@@ -3304,7 +4240,17 @@ export function ModulesScreen(props: { store: AppStore }) {
                 : "Raw JSONC editor (preserves comments and formatting)"
             }
             actions={
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: 6,
+                  flexShrink: 1,
+                  minWidth: 0,
+                  maxWidth: "100%",
+                }}
+              >
                 <If when={isDirty()}>
                   <StatusBadge label="Unsaved Changes" tone="warn" testId="badge-module-dirty" />
                 </If>
@@ -3335,6 +4281,9 @@ export function ModulesScreen(props: { store: AppStore }) {
                         borderWidth: terminal ? 0 : 1,
                         alignItems: "center",
                         justifyContent: "center",
+                        flexShrink: 1,
+                        minWidth: 0,
+                        maxWidth: "100%",
                       }}
                     >
                       <Text
@@ -3342,6 +4291,8 @@ export function ModulesScreen(props: { store: AppStore }) {
                         style={{
                           fontSize: terminal ? 12 : 13,
                           fontWeight: "500",
+                          flexShrink: 1,
+                          minWidth: 0,
                         }}
                       >
                         Edit in Raw JSONC
@@ -3390,14 +4341,21 @@ export function ModulesScreen(props: { store: AppStore }) {
             <If
               when={editorMode() === "structured"}
               else={
-                <View style={{ gap: 8 }}>
+                <View style={{ gap: 8, minWidth: 0 }}>
                   <If when={rawCommentsWarning()}>
                     {(warnText) => (
                       <View
                         class="bg-muted/40 border border-border rounded"
-                        style={{ padding: 8 }}
+                        style={{
+                          padding: terminal ? 6 : 8,
+                          minWidth: 0,
+                          overflow: "hidden",
+                        }}
                       >
-                        <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                        <Text
+                          class="text-muted-foreground"
+                          style={{ fontSize: 12, flexShrink: 1, minWidth: 0 }}
+                        >
                           {warnText()}
                         </Text>
                       </View>
@@ -3407,29 +4365,55 @@ export function ModulesScreen(props: { store: AppStore }) {
                     {(err) => (
                       <View
                         class="bg-destructive/15 border border-destructive rounded"
-                        style={{ padding: 8 }}
+                        style={{
+                          padding: terminal ? 6 : 8,
+                          minWidth: 0,
+                          overflow: "hidden",
+                        }}
                       >
                         <Text
                           class="text-destructive"
-                          style={{ fontFamily: "monospace", fontSize: 12 }}
+                          style={{
+                            fontFamily: "monospace",
+                            fontSize: 12,
+                            flexShrink: 1,
+                            minWidth: 0,
+                          }}
                         >
                           {err()}
                         </Text>
                       </View>
                     )}
                   </If>
-                  <FieldInput
-                    label={`Verbatim JSONC (${mod().kind}/${mod().id}.jsonc)`}
-                    value={rawJsonc()}
-                    onChange={(v) => {
-                      rawJsonc.set(v);
-                      rawOrigin.set("user_raw");
-                      lastRawSyncedStructuredSig.set("");
+                  <View
+                    style={{
+                      minWidth: 0,
+                      width: "100%",
+                      maxWidth: "100%",
+                      overflow: "hidden",
                     }}
-                    multiline
-                    testId="input-module-raw-jsonc"
-                  />
-                  <View style={{ flexDirection: "row", gap: 8 }}>
+                  >
+                    <FieldInput
+                      label={`Verbatim JSONC (${mod().kind}/${mod().id}.jsonc)`}
+                      value={rawJsonc()}
+                      onChange={(v) => {
+                        rawJsonc.set(v);
+                        rawOrigin.set("user_raw");
+                        lastRawSyncedStructuredSig.set("");
+                      }}
+                      multiline
+                      testId="input-module-raw-jsonc"
+                    />
+                  </View>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: 8,
+                      minWidth: 0,
+                    }}
+                  >
                     <ActionButton
                       label="Save Raw JSONC"
                       variant="primary"
@@ -3455,16 +4439,32 @@ export function ModulesScreen(props: { store: AppStore }) {
   );
 
   return (
-    <View style={{ gap: terminal ? 8 : 14 }}>
+    <View style={{ gap: terminal ? 8 : 14, minWidth: 0 }}>
       {kindTabsBar}
       <View
         style={{
           flexDirection: terminal ? "column" : "row",
+          flexWrap: terminal ? "nowrap" : "wrap",
           alignItems: "stretch",
           gap: terminal ? 8 : 14,
+          minWidth: 0,
         }}
       >
-        <View style={{ width: terminal ? "100%" : 260 }}>{moduleListPanel}</View>
+        <View
+          style={
+            terminal
+              ? { width: "100%", minWidth: 0, maxWidth: "100%" }
+              : {
+                  flexGrow: 1,
+                  flexShrink: 1,
+                  flexBasis: 240,
+                  minWidth: 0,
+                  maxWidth: "100%",
+                }
+          }
+        >
+          {moduleListPanel}
+        </View>
         {editorPanel}
       </View>
     </View>

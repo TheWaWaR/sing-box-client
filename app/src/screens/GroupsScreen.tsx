@@ -1,4 +1,4 @@
-import { computed, List, signal, Text, View } from "nsh";
+import { computed, List, signal, Text, View, windowSize } from "nsh";
 import {
   ActionButton,
   FieldInput,
@@ -46,20 +46,32 @@ export function GroupsScreen(props: { store: AppStore }) {
   });
 
   const daemonAvailable = computed(() => store.targetStatus()?.daemonAvailable ?? false);
+  const groupColumns = computed(() => {
+    if (isTerminal()) return 1;
+    const width = windowSize().width;
+    if (width < 680) return 1;
+    if (width < 980) return 2;
+    return 3;
+  });
 
   return (
-    <View class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}>
+    <View
+      class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}
+      style={{ minWidth: 0 }}
+    >
       <SectionCard
         title="Outbound Groups"
         subtitle={`${filteredGroups().length} of ${store.groups().length} groups`}
       >
-        <FieldInput
-          label="Search Groups"
-          value={query()}
-          placeholder="Filter by group tag or outbound member tag..."
-          onChange={(v) => query.set(v)}
-          testId="groups-search"
-        />
+        <View style={{ minWidth: 0 }}>
+          <FieldInput
+            label="Search Groups"
+            value={query()}
+            placeholder="Filter by group tag or outbound member tag..."
+            onChange={(v) => query.set(v)}
+            testId="groups-search"
+          />
+        </View>
       </SectionCard>
 
       <If
@@ -95,7 +107,10 @@ export function GroupsScreen(props: { store: AppStore }) {
                       title={group().tag}
                       subtitle={`${group().type} · ${group().items.length} members · selected: ${selectedParts().label || "—"}`}
                       actions={
-                        <View class="flex-row flex-wrap items-center gap-1.5">
+                        <View
+                          class="flex-row flex-wrap items-center gap-1.5"
+                          style={{ minWidth: 0, maxWidth: "100%", flexShrink: 1 }}
+                        >
                           <StatusBadge
                             label={group().type}
                             tone={group().selectable ? "accent" : "muted"}
@@ -130,8 +145,24 @@ export function GroupsScreen(props: { store: AppStore }) {
                       <If
                         when={isExpanded()}
                         else={
-                          <View class="flex-row flex-wrap items-center justify-between gap-2 rounded border border-border/60 bg-muted/20 px-3 py-1.5">
-                            <Text class="text-xs text-muted-foreground">
+                          <View
+                            class={
+                              isTerminal()
+                                ? "flex-row flex-wrap items-center justify-between gap-2 rounded border border-border/60 bg-muted/20"
+                                : "flex-row flex-wrap items-center justify-between gap-2 rounded border border-border/60 bg-muted/20 px-3 py-1.5"
+                            }
+                            style={{
+                              minWidth: 0,
+                              overflow: "hidden",
+                              ...(isTerminal()
+                                ? { paddingHorizontal: 6, paddingVertical: 4 }
+                                : {}),
+                            }}
+                          >
+                            <Text
+                              class="text-xs text-muted-foreground"
+                              style={{ flexShrink: 1, minWidth: 0 }}
+                            >
                               {`Active: ${selectedParts().label || "—"} · ${group().items.length} members collapsed`}
                             </Text>
                             <If when={(selectedItem()?.urlTestDelay ?? 0) > 0}>
@@ -146,9 +177,10 @@ export function GroupsScreen(props: { store: AppStore }) {
                         <List
                           each={group().items}
                           viewport="parent"
-                          numColumns={isTerminal() ? 1 : 3}
+                          numColumns={groupColumns()}
                           estimatedItemSize={isTerminal() ? 30 : 68}
                           keyExtractor={(item) => item.tag}
+                          style={{ minWidth: 0, width: "100%", overflow: "hidden" }}
                           contentStyle={{
                             gap: isTerminal() ? 4 : 8,
                           }}
@@ -164,7 +196,7 @@ export function GroupsScreen(props: { store: AppStore }) {
                               <View
                                 class={
                                   isTerminal()
-                                    ? `flex-row items-center justify-between gap-2 rounded border px-2 py-1 ${
+                                    ? `flex-row flex-wrap items-center justify-between gap-2 rounded border ${
                                         isSelected()
                                           ? "border-primary bg-primary/15"
                                           : "border-border bg-muted/30"
@@ -175,6 +207,14 @@ export function GroupsScreen(props: { store: AppStore }) {
                                           : "border-border bg-muted/30"
                                       }`
                                 }
+                                style={{
+                                  minWidth: 0,
+                                  maxWidth: "100%",
+                                  overflow: "hidden",
+                                  ...(isTerminal()
+                                    ? { paddingHorizontal: 6, paddingVertical: 4 }
+                                    : {}),
+                                }}
                                 onPress={() => {
                                   if (group().selectable) {
                                     void store.selectOutbound(
@@ -185,14 +225,34 @@ export function GroupsScreen(props: { store: AppStore }) {
                                 }}
                                 testID={`group-item-${group().tag}-${item().tag}`}
                               >
-                                <View class="flex-row flex-wrap items-center justify-between gap-1.5">
-                                  <View class="flex-row flex-wrap items-center gap-1.5">
+                                <View
+                                  class="flex-row flex-wrap items-center justify-between gap-1.5"
+                                  style={{
+                                    flexShrink: 1,
+                                    minWidth: 0,
+                                    maxWidth: "100%",
+                                  }}
+                                >
+                                  <View
+                                    class="flex-row flex-wrap items-center gap-1.5"
+                                    style={{
+                                      flexShrink: 1,
+                                      minWidth: 0,
+                                      maxWidth: "100%",
+                                    }}
+                                  >
                                     <Text
                                       class={
                                         isSelected()
                                           ? "text-sm font-semibold text-primary"
                                           : "text-sm font-medium text-foreground"
                                       }
+                                      style={{
+                                        flexShrink: 1,
+                                        minWidth: 0,
+                                        numberOfLines: 1,
+                                        textOverflow: "ellipsis",
+                                      }}
                                     >
                                       {parts().label}
                                     </Text>
@@ -213,8 +273,18 @@ export function GroupsScreen(props: { store: AppStore }) {
                                   />
                                 </View>
 
-                                <View class="flex-row flex-wrap items-center justify-between gap-1.5">
-                                  <Text class="text-xs text-muted-foreground">
+                                <View
+                                  class="flex-row flex-wrap items-center justify-between gap-1.5"
+                                  style={{
+                                    flexShrink: 1,
+                                    minWidth: 0,
+                                    maxWidth: "100%",
+                                  }}
+                                >
+                                  <Text
+                                    class="text-xs text-muted-foreground"
+                                    style={{ flexShrink: 1, minWidth: 0 }}
+                                  >
                                     {item().type}
                                   </Text>
                                   <If when={isSelected()}>
@@ -236,11 +306,13 @@ export function GroupsScreen(props: { store: AppStore }) {
               title="No Matching Groups"
               subtitle={`No outbound groups or members matched "${query().trim()}".`}
             >
-              <ActionButton
-                label="Clear Search"
-                variant="ghost"
-                onPress={() => query.set("")}
-              />
+              <View class="flex-row flex-wrap gap-2" style={{ minWidth: 0 }}>
+                <ActionButton
+                  label="Clear Search"
+                  variant="ghost"
+                  onPress={() => query.set("")}
+                />
+              </View>
             </SectionCard>
           </If>
         }
@@ -253,7 +325,7 @@ export function GroupsScreen(props: { store: AppStore }) {
               : "Start a Profile to inspect outbound groups, switch members, and run latency checks."
           }
         >
-          <View class="flex-row flex-wrap gap-2">
+          <View class="flex-row flex-wrap gap-2" style={{ minWidth: 0 }}>
             <If when={daemonAvailable() && store.profiles().length > 0}>
               <ActionButton
                 label="Start Active Profile"
