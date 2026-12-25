@@ -51,6 +51,11 @@ pub enum StoreError {
         expected: ModuleKind,
         actual: ModuleKind,
     },
+    #[error("{entity} is still referenced by profile(s): {}", profiles.join(", "))]
+    InUse {
+        entity: String,
+        profiles: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +238,14 @@ impl WorkspaceStore {
 
     pub fn delete_source(&self, id: &EntityId) -> Result<(), StoreError> {
         let path = self.source_path(id);
+        atomic::validate_path_within_root(self.config_dir(), &path)?;
+        let referencing = self.profiles_referencing_source(id)?;
+        if !referencing.is_empty() {
+            return Err(StoreError::InUse {
+                entity: format!("source `{id}`"),
+                profiles: referencing,
+            });
+        }
         remove_required_file(self.config_dir(), &path, || format!("source `{id}`"))?;
         let _ = self.delete_snapshot(id);
         Ok(())
@@ -278,6 +291,18 @@ impl WorkspaceStore {
 
     pub fn delete_module(&self, kind: ModuleKind, id: &EntityId) -> Result<(), StoreError> {
         let path = self.module_path(kind, id);
+        atomic::validate_path_within_root(self.config_dir(), &path)?;
+        let target_ref = ModuleRef {
+            kind,
+            id: id.clone(),
+        };
+        let referencing = self.profiles_referencing_module(&target_ref)?;
+        if !referencing.is_empty() {
+            return Err(StoreError::InUse {
+                entity: format!("module `{}/{id}`", kind.dir_name()),
+                profiles: referencing,
+            });
+        }
         remove_required_file(self.config_dir(), &path, || {
             format!("module `{}/{id}`", kind.dir_name())
         })
@@ -348,7 +373,45 @@ impl WorkspaceStore {
 
     pub fn delete_profile(&self, id: &EntityId) -> Result<(), StoreError> {
         let path = self.profile_path(id);
-        remove_required_file(self.config_dir(), &path, || format!("profile `{id}`"))
+        remove_required_file(self.config_dir(), &path, || format!("profile `{id}`"))?;
+        self.delete_compiled(id)?;
+        let settings_path = self.settings_path();
+        if let Some(mut settings) =
+            read_optional_jsonc::<AppSettings>(self.config_dir(), &settings_path)?
+            && settings.active_profile_id.as_ref() == Some(id)
+        {
+            settings.active_profile_id = None;
+            self.save_settings(&settings)?;
+        }
+        Ok(())
+    }
+
+    fn profiles_referencing_source(&self, source_id: &EntityId) -> Result<Vec<String>, StoreError> {
+        let mut refs = Vec::new();
+        for profile in self.list_profiles()? {
+            if let ProfileMode::Composed { sources, .. } = &profile.mode
+                && sources.contains(source_id)
+            {
+                refs.push(profile.id.as_str().to_owned());
+            }
+        }
+        Ok(refs)
+    }
+
+    fn profiles_referencing_module(&self, target: &ModuleRef) -> Result<Vec<String>, StoreError> {
+        let mut refs = Vec::new();
+        for profile in self.list_profiles()? {
+            let referenced = match &profile.mode {
+                ProfileMode::Composed { modules, .. } => modules.contains(target),
+                ProfileMode::Passthrough {
+                    overlay_modules, ..
+                } => overlay_modules.contains(target),
+            };
+            if referenced {
+                refs.push(profile.id.as_str().to_owned());
+            }
+        }
+        Ok(refs)
     }
 
     // -----------------------------------------------------------------------
@@ -462,11 +525,36 @@ impl WorkspaceStore {
     // Higher-level workspace helpers
     // -----------------------------------------------------------------------
 
-    /// Loads the target profile, every module referenced by it (`Composed.modules` or
-    /// `Passthrough.overlay_modules`), and all present snapshots for its referenced sources.
+    /// Returns the set of disabled (`enabled == false`) Source IDs referenced by `profile`.
     ///
-    /// Missing snapshots and snapshots for disabled sources (`enabled == false`) are omitted
-    /// cleanly so the compiler/UI can report them explicitly.
+    /// Propagates [`StoreError::NotFound`] if any referenced Source does not exist in the store.
+    pub fn load_disabled_sources(
+        &self,
+        profile: &Profile,
+    ) -> Result<BTreeSet<EntityId>, StoreError> {
+        let mut disabled = BTreeSet::new();
+        if let ProfileMode::Composed { sources, .. } = &profile.mode {
+            let mut seen = BTreeSet::new();
+            for source_id in sources {
+                if !seen.insert(source_id) {
+                    continue;
+                }
+                let source = self.get_source(source_id)?;
+                if !source.enabled {
+                    disabled.insert(source_id.clone());
+                }
+            }
+        }
+        Ok(disabled)
+    }
+
+    /// Loads the target profile, every module referenced by it (`Composed.modules` or
+    /// `Passthrough.overlay_modules`), and all present snapshots for its enabled sources.
+    ///
+    /// Disabled sources (`enabled == false`) are filtered out of the returned in-memory
+    /// `Profile`'s `Composed.sources` (and their snapshots omitted) so downstream
+    /// `compile_profile` calls skip them cleanly. Deleted/non-existent sources fail with
+    /// [`StoreError::NotFound`] rather than being misreported as missing snapshots.
     #[allow(clippy::type_complexity)]
     pub fn load_compile_inputs(
         &self,
@@ -479,42 +567,45 @@ impl WorkspaceStore {
         ),
         StoreError,
     > {
-        let profile = self.get_profile(profile_id)?;
+        let mut profile = self.get_profile(profile_id)?;
         let mut modules = BTreeMap::new();
         let mut snapshots = BTreeMap::new();
 
-        match &profile.mode {
+        match &mut profile.mode {
             ProfileMode::Composed {
                 sources,
                 modules: module_refs,
                 ..
             } => {
-                for mref in module_refs {
+                for mref in module_refs.iter() {
                     if !modules.contains_key(mref) {
                         let module = self.get_module(mref.kind, &mref.id)?;
                         modules.insert(mref.clone(), module);
                     }
                 }
                 let mut seen_sources = BTreeSet::new();
-                for source_id in sources {
-                    if !seen_sources.insert(source_id) {
+                let mut disabled_sources = BTreeSet::new();
+                for source_id in sources.iter() {
+                    if !seen_sources.insert(source_id.clone()) {
                         continue;
                     }
-                    match self.get_source(source_id) {
-                        Ok(source) if !source.enabled => continue,
-                        Ok(_) => {}
-                        Err(StoreError::NotFound(_)) => {}
-                        Err(err) => return Err(err),
+                    let source = self.get_source(source_id)?;
+                    if !source.enabled {
+                        disabled_sources.insert(source_id.clone());
+                        continue;
                     }
                     if let Some(snapshot) = self.get_snapshot(source_id)? {
                         snapshots.insert(source_id.clone(), snapshot);
                     }
                 }
+                if !disabled_sources.is_empty() {
+                    sources.retain(|s| !disabled_sources.contains(s));
+                }
             }
             ProfileMode::Passthrough {
                 overlay_modules, ..
             } => {
-                for mref in overlay_modules {
+                for mref in overlay_modules.iter() {
                     if !modules.contains_key(mref) {
                         let module = self.get_module(mref.kind, &mref.id)?;
                         modules.insert(mref.clone(), module);

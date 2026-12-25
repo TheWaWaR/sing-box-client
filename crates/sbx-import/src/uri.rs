@@ -272,7 +272,8 @@ fn parse_vless(uri: &str) -> Result<Map<String, Value>, ImportError> {
         .to_ascii_lowercase();
     match security.as_str() {
         "tls" | "xtls" => {
-            let tls = build_tls(&params, true, false, uri)?;
+            let mut tls = build_tls(&params, true, false, uri)?;
+            apply_host_sni_fallback(&mut tls, &params);
             obj.insert("tls".into(), Value::Object(tls));
         }
         "reality" => {
@@ -292,7 +293,7 @@ fn parse_vless(uri: &str) -> Result<Map<String, Value>, ImportError> {
     let host = non_empty_param(&params, &["host"]);
     let path = non_empty_param(&params, &["path"]);
     let service_name = non_empty_param(&params, &["serviceName", "service_name"]);
-    if let Some(transport) = build_transport(net_type, host, path, service_name) {
+    if let Some(transport) = build_transport(net_type, host, path, service_name, uri)? {
         obj.insert("transport".into(), Value::Object(transport));
     }
 
@@ -411,7 +412,8 @@ fn parse_vmess(uri: &str) -> Result<Map<String, Value>, ImportError> {
         host.as_deref(),
         path.as_deref(),
         service_name.as_deref(),
-    ) {
+        uri,
+    )? {
         obj.insert("transport".into(), Value::Object(transport));
     }
 
@@ -497,7 +499,17 @@ fn parse_shadowsocks(uri: &str) -> Result<Map<String, Value>, ImportError> {
             None => (plugin_raw.trim(), None),
         };
         if !plugin.is_empty() {
-            obj.insert("plugin".into(), json!(plugin));
+            let normalized_plugin = match plugin.to_ascii_lowercase().as_str() {
+                "obfs-local" | "simple-obfs" | "simple-obfs-local" => "obfs-local",
+                "v2ray-plugin" => "v2ray-plugin",
+                _ => {
+                    return Err(invalid_uri(
+                        uri,
+                        format!("unsupported shadowsocks plugin `{plugin}`"),
+                    ));
+                }
+            };
+            obj.insert("plugin".into(), json!(normalized_plugin));
             if let Some(opts) = opts.filter(|o| !o.is_empty()) {
                 obj.insert("plugin_opts".into(), json!(opts));
             }
@@ -550,7 +562,10 @@ fn parse_trojan(uri: &str) -> Result<Map<String, Value>, ImportError> {
         .to_ascii_lowercase();
     if security != "none" {
         let is_reality = security == "reality";
-        let tls = build_tls(&params, true, is_reality, uri)?;
+        let mut tls = build_tls(&params, true, is_reality, uri)?;
+        if !is_reality {
+            apply_host_sni_fallback(&mut tls, &params);
+        }
         obj.insert("tls".into(), Value::Object(tls));
     }
 
@@ -558,7 +573,7 @@ fn parse_trojan(uri: &str) -> Result<Map<String, Value>, ImportError> {
     let host = non_empty_param(&params, &["host"]);
     let path = non_empty_param(&params, &["path"]);
     let service_name = non_empty_param(&params, &["serviceName", "service_name"]);
-    if let Some(transport) = build_transport(net_type, host, path, service_name) {
+    if let Some(transport) = build_transport(net_type, host, path, service_name, uri)? {
         obj.insert("transport".into(), Value::Object(transport));
     }
 
@@ -573,24 +588,32 @@ fn parse_hysteria2(uri: &str) -> Result<Map<String, Value>, ImportError> {
     let parsed = parse_url(uri)?;
     let password = extract_full_userinfo(&parsed);
     let server = extract_host(&parsed, uri)?;
-    let port = extract_nonzero_port_or_default(parsed.port(), 443, uri)?;
+    if parsed.port() == Some(0) {
+        return Err(invalid_uri(uri, "port must be non-zero"));
+    }
+    let explicit_port = parsed.port();
     let params = parse_raw_query(parsed.query());
-    let tag = extract_tag(&parsed, "hysteria2", &server, port);
+    let server_ports = match non_empty_param(&params, &["mport", "ports"]) {
+        Some(mport) => parse_singbox_port_ranges(mport, uri)?,
+        None => Vec::new(),
+    };
+    let tag = extract_tag(&parsed, "hysteria2", &server, explicit_port.unwrap_or(443));
 
     let mut obj = Map::new();
     obj.insert("type".into(), json!("hysteria2"));
     obj.insert("tag".into(), json!(tag));
     obj.insert("server".into(), json!(server));
-    obj.insert("server_port".into(), json!(port));
+    if let Some(port) = explicit_port {
+        obj.insert("server_port".into(), json!(port));
+    } else if server_ports.is_empty() {
+        obj.insert("server_port".into(), json!(443));
+    }
     if !password.is_empty() {
         obj.insert("password".into(), json!(password));
     }
 
-    if let Some(mport) = non_empty_param(&params, &["mport", "ports"]) {
-        let ports = parse_singbox_port_ranges(mport, uri)?;
-        if !ports.is_empty() {
-            obj.insert("server_ports".into(), json!(ports));
-        }
+    if !server_ports.is_empty() {
+        obj.insert("server_ports".into(), json!(server_ports));
     }
 
     if let Some(obfs_type) = non_empty_param(&params, &["obfs"])
@@ -699,11 +722,19 @@ fn normalize_sha256_pin(raw: &str, uri: &str) -> Result<String, ImportError> {
 
 fn parse_tuic(uri: &str) -> Result<Map<String, Value>, ImportError> {
     let parsed = parse_url(uri)?;
-    let uuid = pct_decode(parsed.username());
+    let raw_user = pct_decode(parsed.username());
+    let raw_pass = parsed.password().map(pct_decode).unwrap_or_default();
+    let (uuid, password) = if raw_pass.is_empty() {
+        match raw_user.split_once(':') {
+            Some((u, p)) => (u.to_owned(), p.to_owned()),
+            None => (raw_user, String::new()),
+        }
+    } else {
+        (raw_user, raw_pass)
+    };
     if uuid.is_empty() {
         return Err(invalid_uri(uri, "tuic URI missing uuid"));
     }
-    let password = parsed.password().map(pct_decode).unwrap_or_default();
     let server = extract_host(&parsed, uri)?;
     let port = extract_nonzero_port(parsed.port(), uri, "tuic URI missing port")?;
     let params = parse_raw_query(parsed.query());
@@ -721,14 +752,14 @@ fn parse_tuic(uri: &str) -> Result<Map<String, Value>, ImportError> {
     if let Some(cc) = non_empty_param(&params, &["congestion_control", "congestionControl"]) {
         obj.insert("congestion_control".into(), json!(cc));
     }
-    if let Some(mode) = non_empty_param(&params, &["udp_relay_mode", "udpRelayMode"]) {
+    let udp_over_stream = bool_param(&params, &["udp_over_stream", "udpOverStream"]);
+    if udp_over_stream {
+        obj.insert("udp_over_stream".into(), json!(true));
+    } else if let Some(mode) = non_empty_param(&params, &["udp_relay_mode", "udpRelayMode"]) {
         obj.insert("udp_relay_mode".into(), json!(mode));
     }
     if bool_param(&params, &["reduce_rtt", "zero_rtt_handshake"]) {
         obj.insert("zero_rtt_handshake".into(), json!(true));
-    }
-    if bool_param(&params, &["udp_over_stream"]) {
-        obj.insert("udp_over_stream".into(), json!(true));
     }
 
     let mut tls = build_tls(&params, true, false, uri)?;
@@ -817,15 +848,28 @@ fn parse_wireguard(uri: &str) -> Result<Map<String, Value>, ImportError> {
     endpoint.insert("tag".into(), json!(tag));
     endpoint.insert("private_key".into(), json!(private_key));
 
-    if let Some(addr_raw) = non_empty_param(&params, &["address", "ip", "local_address"]) {
-        let addresses: Vec<String> = split_csv(addr_raw)
-            .into_iter()
-            .map(normalize_cidr)
-            .collect();
-        if !addresses.is_empty() {
-            endpoint.insert("address".into(), json!(addresses));
-        }
+    let addr_raw = non_empty_param(
+        &params,
+        &[
+            "address",
+            "ip",
+            "local_address",
+            "local-address",
+            "localAddress",
+        ],
+    )
+    .ok_or_else(|| invalid_uri(uri, "wireguard URI missing local tunnel `address`"))?;
+    let addresses: Vec<String> = split_csv(addr_raw)
+        .into_iter()
+        .map(normalize_cidr)
+        .collect();
+    if addresses.is_empty() {
+        return Err(invalid_uri(
+            uri,
+            "wireguard URI has empty local tunnel `address`",
+        ));
     }
+    endpoint.insert("address".into(), json!(addresses));
 
     if let Some(mtu_str) = non_empty_param(&params, &["mtu"]) {
         let mtu: u32 = mtu_str
@@ -990,6 +1034,21 @@ fn parse_socks(uri: &str, version: &str) -> Result<Map<String, Value>, ImportErr
 
 fn parse_http(uri: &str, is_https: bool) -> Result<Map<String, Value>, ImportError> {
     let parsed = parse_url(uri)?;
+    if !matches!(parsed.path(), "" | "/") {
+        return Err(invalid_uri(
+            uri,
+            "http/https proxy URI must not contain a non-root path",
+        ));
+    }
+    let user = pct_decode(parsed.username());
+    let pass = parsed.password().map(pct_decode).filter(|p| !p.is_empty());
+    let has_credentials = !user.is_empty() || pass.is_some();
+    if !uri_has_explicit_port(uri) && !has_credentials {
+        return Err(invalid_uri(
+            uri,
+            "http/https proxy URI requires an explicit `:port` or username/password credentials",
+        ));
+    }
     let server = extract_host(&parsed, uri)?;
     let port = extract_nonzero_port_or_default(parsed.port(), if is_https { 443 } else { 80 }, uri)?;
     let params = parse_raw_query(parsed.query());
@@ -1001,11 +1060,10 @@ fn parse_http(uri: &str, is_https: bool) -> Result<Map<String, Value>, ImportErr
     obj.insert("server".into(), json!(server));
     obj.insert("server_port".into(), json!(port));
 
-    let user = pct_decode(parsed.username());
     if !user.is_empty() {
         obj.insert("username".into(), json!(user));
     }
-    if let Some(pass) = parsed.password().map(pct_decode).filter(|p| !p.is_empty()) {
+    if let Some(pass) = pass {
         obj.insert("password".into(), json!(pass));
     }
 
@@ -1019,6 +1077,28 @@ fn parse_http(uri: &str, is_https: bool) -> Result<Map<String, Value>, ImportErr
     }
 
     Ok(obj)
+}
+
+fn uri_has_explicit_port(uri: &str) -> bool {
+    let Some((_, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    let authority_and_path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let authority = authority_and_path
+        .split_once('/')
+        .map_or(authority_and_path, |(a, _)| a);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp);
+    if let Some(after_bracket) = host_port.strip_prefix('[') {
+        after_bracket
+            .split_once(']')
+            .is_some_and(|(_, tail)| tail.starts_with(':') && tail.len() > 1)
+    } else {
+        host_port
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,13 +1166,29 @@ fn build_tls(
     Ok(tls)
 }
 
+fn apply_host_sni_fallback(tls: &mut Map<String, Value>, params: &HashMap<String, String>) {
+    if !tls.contains_key("server_name")
+        && let Some(host_raw) = non_empty_param(params, &["host"])
+        && let Some(first_host) = split_csv(host_raw).into_iter().next()
+    {
+        tls.insert("server_name".into(), json!(first_host));
+    }
+}
+
 fn build_transport(
     net_type: &str,
     host: Option<&str>,
     path: Option<&str>,
     service_name: Option<&str>,
-) -> Option<Map<String, Value>> {
-    match net_type.to_ascii_lowercase().as_str() {
+    uri: &str,
+) -> Result<Option<Map<String, Value>>, ImportError> {
+    match net_type.trim().to_ascii_lowercase().as_str() {
+        "" | "tcp" | "raw" | "none" => Ok(None),
+        "quic" => {
+            let mut t = Map::new();
+            t.insert("type".into(), json!("quic"));
+            Ok(Some(t))
+        }
         "ws" | "websocket" => {
             let mut t = Map::new();
             t.insert("type".into(), json!("ws"));
@@ -1109,7 +1205,7 @@ fn build_transport(
             if let Some(h) = host.filter(|h| !h.is_empty()) {
                 t.insert("headers".into(), json!({ "Host": h }));
             }
-            Some(t)
+            Ok(Some(t))
         }
         "grpc" => {
             let mut t = Map::new();
@@ -1121,7 +1217,7 @@ fn build_transport(
             if let Some(svc) = svc {
                 t.insert("service_name".into(), json!(svc));
             }
-            Some(t)
+            Ok(Some(t))
         }
         "http" | "h2" => {
             let mut t = Map::new();
@@ -1135,7 +1231,7 @@ fn build_transport(
             if let Some(p) = path.filter(|p| !p.is_empty()) {
                 t.insert("path".into(), json!(p));
             }
-            Some(t)
+            Ok(Some(t))
         }
         "httpupgrade" => {
             let mut t = Map::new();
@@ -1146,9 +1242,12 @@ fn build_transport(
             if let Some(p) = path.filter(|p| !p.is_empty()) {
                 t.insert("path".into(), json!(p));
             }
-            Some(t)
+            Ok(Some(t))
         }
-        _ => None,
+        other => Err(invalid_uri(
+            uri,
+            format!("unsupported transport `{other}`"),
+        )),
     }
 }
 

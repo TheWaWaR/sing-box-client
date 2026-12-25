@@ -1,4 +1,4 @@
-import { computed, signal, Text, View } from "nsh";
+import { computed, List, signal, Text, View } from "nsh";
 import {
   ActionButton,
   FieldInput,
@@ -7,7 +7,7 @@ import {
   StatusBadge,
 } from "../components/Primitives";
 import type { AppStore } from "../state";
-import { splitNamespacedTag, type LiveGroup } from "../types";
+import { splitNamespacedTag, type LiveGroup, type LiveGroupItem } from "../types";
 
 function delayTone(delayMs: number): "ok" | "warn" | "error" | "muted" {
   if (delayMs <= 0) return "muted";
@@ -20,6 +20,8 @@ function delayTone(delayMs: number): "ok" | "warn" | "error" | "muted" {
 export function GroupsScreen(props: { store: AppStore }) {
   const store = props.store;
   const query = signal("");
+  const expandOverrides = signal<Record<string, boolean>>({});
+  const hasActiveQuery = computed(() => query().trim().length > 0);
 
   const filteredGroups = computed<LiveGroup[]>(() => {
     const q = query().trim().toLowerCase();
@@ -71,6 +73,22 @@ export function GroupsScreen(props: { store: AppStore }) {
                   const selectedParts = computed(() =>
                     splitNamespacedTag(group().selected),
                   );
+                  const selectedItem = computed<LiveGroupItem | undefined>(() =>
+                    group().items.find((item) => item.tag === group().selected),
+                  );
+                  const isExpanded = computed(() => {
+                    if (hasActiveQuery()) return true;
+                    const overrides = expandOverrides();
+                    const tag = group().tag;
+                    return tag in overrides ? overrides[tag] : group().isExpand;
+                  });
+
+                  const toggleExpanded = () => {
+                    const tag = group().tag;
+                    const next = !isExpanded();
+                    expandOverrides.set({ ...expandOverrides(), [tag]: next });
+                    void store.setGroupExpand(tag, next);
+                  };
 
                   return (
                     <SectionCard
@@ -89,6 +107,16 @@ export function GroupsScreen(props: { store: AppStore }) {
                             />
                           </If>
                           <ActionButton
+                            label={
+                              isExpanded()
+                                ? "Collapse"
+                                : `Expand (${group().items.length})`
+                            }
+                            variant="ghost"
+                            onPress={toggleExpanded}
+                            testId={`group-toggle-expand-${group().tag}`}
+                          />
+                          <ActionButton
                             label="URLTest"
                             variant="secondary"
                             onPress={() => {
@@ -99,8 +127,33 @@ export function GroupsScreen(props: { store: AppStore }) {
                         </View>
                       }
                     >
-                      <View class={isTerminal() ? "flex-col gap-1" : "flex-row flex-wrap gap-2"}>
-                        <Each of={group().items} key={(item) => item.tag}>
+                      <If
+                        when={isExpanded()}
+                        else={
+                          <View class="flex-row flex-wrap items-center justify-between gap-2 rounded border border-border/60 bg-muted/20 px-3 py-1.5">
+                            <Text class="text-xs text-muted-foreground">
+                              {`Active: ${selectedParts().label || "—"} · ${group().items.length} members collapsed`}
+                            </Text>
+                            <If when={(selectedItem()?.urlTestDelay ?? 0) > 0}>
+                              <StatusBadge
+                                label={`${selectedItem()?.urlTestDelay ?? 0}ms`}
+                                tone={delayTone(selectedItem()?.urlTestDelay ?? 0)}
+                              />
+                            </If>
+                          </View>
+                        }
+                      >
+                        <List
+                          each={group().items}
+                          viewport="parent"
+                          numColumns={isTerminal() ? 1 : 3}
+                          estimatedItemSize={isTerminal() ? 30 : 68}
+                          keyExtractor={(item) => item.tag}
+                          contentStyle={{
+                            gap: isTerminal() ? 4 : 8,
+                          }}
+                          testID={`group-list-${group().tag}`}
+                        >
                           {(item) => {
                             const parts = computed(() => splitNamespacedTag(item().tag));
                             const isSelected = computed(
@@ -116,22 +169,20 @@ export function GroupsScreen(props: { store: AppStore }) {
                                           ? "border-primary bg-primary/15"
                                           : "border-border bg-muted/30"
                                       }`
-                                    : `min-w-[200px] flex-1 flex-col gap-1.5 rounded-md border px-3 py-2 ${
+                                    : `flex-1 flex-col gap-1.5 rounded-md border px-3 py-2 ${
                                         isSelected()
                                           ? "border-primary bg-primary/15"
                                           : "border-border bg-muted/30"
                                       }`
                                 }
-                                onPress={
-                                  group().selectable
-                                    ? () => {
-                                        void store.selectOutbound(
-                                          group().tag,
-                                          item().tag,
-                                        );
-                                      }
-                                    : undefined
-                                }
+                                onPress={() => {
+                                  if (group().selectable) {
+                                    void store.selectOutbound(
+                                      group().tag,
+                                      item().tag,
+                                    );
+                                  }
+                                }}
                                 testID={`group-item-${group().tag}-${item().tag}`}
                               >
                                 <View class="flex-row flex-wrap items-center justify-between gap-1.5">
@@ -173,8 +224,8 @@ export function GroupsScreen(props: { store: AppStore }) {
                               </View>
                             );
                           }}
-                        </Each>
-                      </View>
+                        </List>
+                      </If>
                     </SectionCard>
                   );
                 }}

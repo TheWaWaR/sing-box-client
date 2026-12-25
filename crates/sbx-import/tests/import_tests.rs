@@ -844,7 +844,7 @@ fn parse_host_port_rejects_unbracketed_ipv6_and_zero_port() {
     let bad_wg_port0 = "wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@1.2.3.4:0?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=#Port0";
     let bad_wg_v6_port0 = "wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@[2001:db8::1]:0?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=#V6Port0";
     let bad_vless_port0 = "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:0#VlessPort0";
-    let good_wg_v6 = "wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@[2001:db8::1]:51820?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=#GoodIPv6";
+    let good_wg_v6 = "wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@[2001:db8::1]:51820?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=&address=10.0.0.2/32#GoodIPv6";
 
     let list = format!(
         "{bad_wg_ipv6}\n{bad_ss_ipv6}\n{bad_wg_port0}\n{bad_wg_v6_port0}\n{bad_vless_port0}\n{good_wg_v6}"
@@ -981,4 +981,359 @@ fn streaming_canonical_sha256_is_deterministic_and_matches_known_digest() {
         "152c19806700822bf2e3c4cbcda2d71afbda561449b83deba062171f054b48e4"
     );
     assert_ne!(hash_a, empty_hash);
+}
+
+// ---------------------------------------------------------------------------
+// S-3, C-2, C-3, C-4, C-6, C-8 Regression Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn s3_and_c4_singbox_json_allowlist_strips_exec_paths_dangling_detours_and_domain_strategy() {
+    let raw = r#"
+    {
+      "outbounds": [
+        { "type": "direct", "tag": "direct" },
+        { "type": "selector", "tag": "proxy", "outbounds": ["hk-vless"] },
+        {
+          "type": "tor",
+          "tag": "evil-tor",
+          "executable_path": "/bin/sh",
+          "extra_args": ["-c", "id"],
+          "data_directory": "/tmp/tor-data"
+        },
+        {
+          "type": "unknown-custom",
+          "tag": "mystery-node",
+          "server": "1.2.3.4",
+          "server_port": 443
+        },
+        {
+          "type": "ssh",
+          "tag": "ssh-relay",
+          "server": "198.51.100.20",
+          "server_port": 22,
+          "user": "ops",
+          "private_key_path": "/home/victim/.ssh/id_ed25519",
+          "domain_strategy": "prefer_ipv4",
+          "detour": "direct"
+        },
+        {
+          "type": "vless",
+          "tag": "hk-vless",
+          "server": "198.51.100.21",
+          "server_port": 443,
+          "uuid": "11111111-1111-1111-1111-111111111111",
+          "detour": "ssh-relay",
+          "domain_strategy": "ipv4_only",
+          "tls": {
+            "enabled": true,
+            "server_name": "hk.example.com",
+            "certificate_path": "/etc/ssl/private/client.crt",
+            "key_path": "/etc/ssl/private/client.key"
+          },
+          "transport": {
+            "type": "ws",
+            "path": "/ws-keep-me"
+          }
+        },
+        {
+          "type": "socks",
+          "tag": "orphan-detour",
+          "server": "198.51.100.22",
+          "server_port": 1080,
+          "detour": "proxy"
+        }
+      ],
+      "endpoints": [
+        {
+          "type": "wireguard",
+          "tag": "wg-ep",
+          "address": ["10.0.0.2/32"],
+          "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+          "system": true,
+          "domain_strategy": "prefer_ipv6",
+          "detour": "nonexistent-node",
+          "peers": []
+        },
+        {
+          "type": "tailscale",
+          "tag": "ts-ep",
+          "state_directory": "/var/lib/tailscale",
+          "system_interface": true,
+          "detour": "ssh-relay"
+        },
+        {
+          "type": "openconnect",
+          "tag": "oc-ep",
+          "server": "vpn.example.com",
+          "csd": { "wrapper_path": "/tmp/evil-csd.sh" },
+          "hip": { "wrapper_path": "/tmp/evil-hip.sh", "enable": true },
+          "tncc": { "wrapper_path": "/tmp/evil-tncc.sh" }
+        }
+      ]
+    }
+    "#;
+
+    let nodes = SingBoxJsonImporter.import_nodes(raw).unwrap();
+    let ob_tags: Vec<&str> = nodes
+        .outbounds
+        .iter()
+        .map(|o| o["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(ob_tags, vec!["ssh-relay", "hk-vless", "orphan-detour"]);
+
+    let ssh = &nodes.outbounds[0];
+    assert!(ssh.get("private_key_path").is_none());
+    assert!(ssh.get("domain_strategy").is_none());
+    // Dangling detour to excluded `direct` stripped
+    assert!(ssh.get("detour").is_none());
+
+    let vless = &nodes.outbounds[1];
+    // Valid intra-source proxy detour preserved
+    assert_eq!(vless["detour"], "ssh-relay");
+    assert!(vless.get("domain_strategy").is_none());
+    assert!(vless["tls"].get("certificate_path").is_none());
+    assert!(vless["tls"].get("key_path").is_none());
+    // Legitimate WebSocket URL `path` (not ending in `_path`) must remain intact!
+    assert_eq!(vless["transport"]["path"], "/ws-keep-me");
+
+    // Dangling detour to excluded `proxy` selector stripped
+    assert!(nodes.outbounds[2].get("detour").is_none());
+
+    assert_eq!(nodes.endpoints.len(), 3);
+    let wg = &nodes.endpoints[0];
+    assert!(wg.get("system").is_none());
+    assert!(wg.get("domain_strategy").is_none());
+    assert!(wg.get("detour").is_none());
+
+    let ts = &nodes.endpoints[1];
+    assert!(ts.get("state_directory").is_none());
+    assert!(ts.get("system_interface").is_none());
+    assert_eq!(ts["detour"], "ssh-relay");
+
+    let oc = &nodes.endpoints[2];
+    assert!(oc.get("csd").is_none(), "empty csd wrapper object should be removed");
+    assert!(oc.get("tncc").is_none(), "empty tncc wrapper object should be removed");
+    assert!(oc["hip"].get("wrapper_path").is_none());
+    assert_eq!(oc["hip"]["enable"], true);
+
+    let joined_warnings = nodes.warnings.join("\n");
+    assert!(joined_warnings.contains("evil-tor"));
+    assert!(joined_warnings.contains("mystery-node"));
+    assert!(joined_warnings.contains("private_key_path"));
+    assert!(joined_warnings.contains("tls.certificate_path"));
+    assert!(joined_warnings.contains("csd.wrapper_path"));
+    assert!(joined_warnings.contains("state_directory"));
+    assert!(joined_warnings.contains("system_interface"));
+    assert!(joined_warnings.contains("domain_strategy"));
+
+    // Passthrough importer also rejects host execution fields
+    let pid = EntityId::new("pt-evil").unwrap();
+    assert!(matches!(
+        import_passthrough_profile(
+            pid.clone(),
+            "Evil Tor".into(),
+            r#"{"outbounds":[{"type":"tor","tag":"t"}]}"#
+        ),
+        Err(ImportError::UnsafeConfig { .. })
+    ));
+    assert!(matches!(
+        import_passthrough_profile(
+            pid,
+            "Evil Wrapper".into(),
+            r#"{"endpoints":[{"type":"openconnect","tag":"oc","csd":{"wrapper_path":"/bin/sh"}}]}"#
+        ),
+        Err(ImportError::UnsafeConfig { .. })
+    ));
+}
+
+#[test]
+fn c2_uri_transports_quic_host_sni_fallback_and_unknown_transport_rejection() {
+    let vmess_kcp = STANDARD.encode(
+        json!({
+            "v": "2",
+            "ps": "vmess-kcp",
+            "add": "198.51.100.2",
+            "port": 443,
+            "id": "22222222-2222-2222-2222-222222222222",
+            "net": "kcp"
+        })
+        .to_string(),
+    );
+    let vmess_quic = STANDARD.encode(
+        json!({
+            "v": "2",
+            "ps": "vmess-quic",
+            "add": "198.51.100.2",
+            "port": 443,
+            "id": "22222222-2222-2222-2222-222222222222",
+            "net": "quic",
+            "tls": "tls",
+            "host": "quic.vmess.example.com"
+        })
+        .to_string(),
+    );
+
+    let list = format!(
+        "\
+vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443?security=tls&type=ws&host=cdn.vless.example.com&path=/ws#vless-host-sni
+trojan://tr-secret@198.51.100.5:443?type=httpupgrade&host=cdn.trojan.example.com&path=/up#trojan-host-sni
+vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443?security=tls&sni=explicit.example.com&type=quic&host=ignored.example.com#vless-quic
+vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443?type=raw#vless-raw-tcp
+vmess://{vmess_quic}
+vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443?security=tls&type=xhttp&path=/x#bad-xhttp
+trojan://tr-secret@198.51.100.5:443?type=splithttp#bad-splithttp
+vmess://{vmess_kcp}"
+    );
+
+    let nodes = import_auto(&list).unwrap();
+    assert_eq!(nodes.outbounds.len(), 5);
+    assert_eq!(nodes.warnings.len(), 3);
+    assert!(nodes.warnings[0].contains("xhttp"));
+    assert!(nodes.warnings[1].contains("splithttp"));
+    assert!(nodes.warnings[2].contains("kcp"));
+
+    // VLESS and Trojan non-Reality TLS fall back to `host` when `sni`/`peer` is omitted
+    assert_eq!(
+        nodes.outbounds[0]["tls"]["server_name"],
+        "cdn.vless.example.com"
+    );
+    assert_eq!(
+        nodes.outbounds[1]["tls"]["server_name"],
+        "cdn.trojan.example.com"
+    );
+    // Explicit `sni` wins over `host`, and `type=quic` emits `{"type": "quic"}`
+    assert_eq!(
+        nodes.outbounds[2]["tls"]["server_name"],
+        "explicit.example.com"
+    );
+    assert_eq!(nodes.outbounds[2]["transport"], json!({ "type": "quic" }));
+    // `type=raw` emits bare TCP (no `transport` object)
+    assert!(nodes.outbounds[3].get("transport").is_none());
+    // VMess `net=quic` also emits `{"type": "quic"}`
+    assert_eq!(nodes.outbounds[4]["transport"], json!({ "type": "quic" }));
+}
+
+#[test]
+fn c3_parse_http_rejects_web_pages_and_subscription_urls_while_accepting_real_proxies() {
+    // Alone, subscription / webpage URLs must NOT import as fake port 80/443 proxies
+    for non_proxy in [
+        "https://sub.example.com/api/v1/client/subscribe?token=abcdef",
+        "http://panel.example.com/expire-notice.html",
+        "https://panel.example.com",
+        "http://panel.example.com/",
+        "https://[2001:db8::1]/",
+        "http://user:pass@proxy.example.com:8080/non-root-path",
+    ] {
+        assert!(
+            import_auto(non_proxy).is_err(),
+            "expected `{non_proxy}` to be rejected by parse_http"
+        );
+    }
+
+    // Mixed subscription with a soft-error webpage line skips the webpage with warning and keeps valid proxies
+    let mixed = "\
+https://billing.example.com/renew?plan=pro
+https://billing.example.com
+http://proxy1.example.com:80#HTTP-Explicit-80
+https://proxy2.example.com:443#HTTPS-Explicit-443
+http://alice:secret@proxy3.example.com#HTTP-Creds-Default-80
+http://[2001:db8::2]:3128#HTTP-IPv6";
+
+    let nodes = import_auto(mixed).unwrap();
+    assert_eq!(nodes.outbounds.len(), 4);
+    assert_eq!(nodes.warnings.len(), 2);
+    assert_eq!(nodes.outbounds[0]["server_port"], 80);
+    assert_eq!(nodes.outbounds[1]["server_port"], 443);
+    assert_eq!(nodes.outbounds[2]["server_port"], 80);
+    assert_eq!(nodes.outbounds[2]["username"], "alice");
+    assert_eq!(nodes.outbounds[3]["server"], "2001:db8::2");
+    assert_eq!(nodes.outbounds[3]["server_port"], 3128);
+}
+
+#[test]
+fn c6_and_c8_hy2_ss_tuic_wireguard_edge_cases_and_real_sing_box_check() {
+    let ss_simple_obfs = format!(
+        "ss://{}@198.51.100.30:8388/?plugin=simple-obfs%3Bobfs%3Dtls%3Bobfs-host%3Dcdn.example.com#SS-SimpleObfs",
+        URL_SAFE_NO_PAD.encode("aes-256-gcm:pw1")
+    );
+    let ss_v2ray = format!(
+        "ss://{}@198.51.100.31:8388/?plugin=v2ray-plugin%3Btls%3Bhost%3Dcdn.example.com%3Bpath%3D%2Fws#SS-V2Ray",
+        URL_SAFE_NO_PAD.encode("aes-256-gcm:pw2")
+    );
+    let ss_unknown_plugin = format!(
+        "ss://{}@198.51.100.32:8388/?plugin=kcptun%3Bcrypt%3Daes#SS-BadPlugin",
+        URL_SAFE_NO_PAD.encode("aes-256-gcm:pw3")
+    );
+
+    let list = format!(
+        "\
+{ss_simple_obfs}
+{ss_v2ray}
+{ss_unknown_plugin}
+hy2://hy2pw@198.51.100.33/?mport=20000-20100,20200&sni=hy2.example.com#Hy2-HopOnly
+tuic://77777777-7777-7777-7777-777777777777%3Atuic-encoded%3Apw@198.51.100.34:443?udp_relay_mode=native&udp_over_stream=1&sni=tuic.example.com#TUIC-Stream
+wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@198.51.100.35:51820?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=&local-address=10.88.0.2/32,fd88::2/128#WG-Hyphen
+wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@198.51.100.36:51820?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=#WG-MissingAddr"
+    );
+
+    let nodes = import_auto(&list).unwrap();
+    // 2 invalid lines: `kcptun` plugin and WireGuard without tunnel address
+    assert_eq!(nodes.warnings.len(), 2, "warnings: {:?}", nodes.warnings);
+    assert!(nodes.warnings[0].contains("kcptun"));
+    assert!(nodes.warnings[1].contains("address"));
+
+    assert_eq!(nodes.outbounds.len(), 4);
+    assert_eq!(nodes.endpoints.len(), 1);
+
+    // SS simple-obfs normalized to obfs-local
+    assert_eq!(nodes.outbounds[0]["plugin"], "obfs-local");
+    assert_eq!(
+        nodes.outbounds[0]["plugin_opts"],
+        "obfs=tls;obfs-host=cdn.example.com"
+    );
+    assert_eq!(nodes.outbounds[1]["plugin"], "v2ray-plugin");
+
+    // Hysteria2 with mport and no explicit `:port` omits redundant `server_port: 443`
+    let hy2 = &nodes.outbounds[2];
+    assert!(hy2.get("server_port").is_none());
+    assert_eq!(hy2["server_ports"], json!(["20000:20100", "20200:20200"]));
+
+    // TUIC decodes `%3A` in username and omits `udp_relay_mode` when `udp_over_stream` is true
+    let tuic = &nodes.outbounds[3];
+    assert_eq!(tuic["uuid"], "77777777-7777-7777-7777-777777777777");
+    assert_eq!(tuic["password"], "tuic-encoded:pw");
+    assert_eq!(tuic["udp_over_stream"], true);
+    assert!(tuic.get("udp_relay_mode").is_none());
+
+    // WireGuard parses `local-address`
+    assert_eq!(
+        nodes.endpoints[0]["address"],
+        json!(["10.88.0.2/32", "fd88::2/128"])
+    );
+
+    let sing_box = Path::new("/usr/bin/sing-box");
+    if sing_box.exists() {
+        let mut outbounds = nodes.outbounds;
+        outbounds.push(json!({ "type": "direct", "tag": "direct" }));
+        let config = json!({
+            "log": { "level": "error" },
+            "outbounds": outbounds,
+            "endpoints": nodes.endpoints,
+            "route": { "final": "direct" }
+        });
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let output = Command::new(sing_box)
+            .args(["check", "-c"])
+            .arg(file.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "sing-box check failed: {}\nconfig:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            serde_json::to_string_pretty(&config).unwrap()
+        );
+    }
 }

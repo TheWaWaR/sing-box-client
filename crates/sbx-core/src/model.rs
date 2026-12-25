@@ -440,12 +440,46 @@ pub struct SourceOrigin {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceMap {
     /// Maps RFC 6901 JSON Pointer -> originating Source/Module/Profile.
+    #[serde(default)]
     pub entries: BTreeMap<String, SourceOrigin>,
+    /// Maps compiled object `tag` -> RFC 6901 JSON Pointer for `[<tag>]` error attribution.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tag_pointers: BTreeMap<String, String>,
 }
 
 impl SourceMap {
     pub fn record(&mut self, pointer: impl Into<String>, origin: SourceOrigin) {
         self.entries.insert(pointer.into(), origin);
+    }
+
+    pub fn record_tag(&mut self, tag: impl Into<String>, pointer: impl Into<String>) {
+        self.tag_pointers.insert(tag.into(), pointer.into());
+    }
+
+    /// Resolves a compiled object `tag` to its RFC 6901 JSON Pointer, if recorded.
+    pub fn pointer_for_tag(&self, tag: &str) -> Option<&str> {
+        if let Some(ptr) = self.tag_pointers.get(tag) {
+            return Some(ptr.as_str());
+        }
+        for (ptr, origin) in &self.entries {
+            if origin.detail.as_deref() == Some(tag)
+                || origin
+                    .detail
+                    .as_deref()
+                    .and_then(|d| d.strip_prefix("groups:"))
+                    == Some(tag)
+                || (origin.kind == OriginKind::ManagedApi && origin.id == tag)
+            {
+                return Some(ptr.as_str());
+            }
+        }
+        None
+     }
+
+    /// Resolves a compiled object `tag` directly to its originating `SourceOrigin`.
+    pub fn lookup_tag(&self, tag: &str) -> Option<&SourceOrigin> {
+        let ptr = self.pointer_for_tag(tag)?;
+        self.lookup(ptr)
     }
 
     /// Finds the most specific origin matching `pointer` (exact match or longest ancestor prefix).

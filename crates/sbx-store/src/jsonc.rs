@@ -1,13 +1,19 @@
-//! Spec-accurate JSONC comment stripper.
+//! Spec-accurate JSONC preprocessor (comments + trailing commas).
 
-/// Strips `//` line comments and `/* ... */` block comments from JSONC input
-/// while preserving string literals (including escaped quotes and backslashes)
-/// and line breaks so `serde_json` error line numbers remain accurate.
+/// Strips `//` line comments, `/* ... */` block comments, and trailing commas
+/// before `}` or `]` from JSONC input while preserving string literals
+/// (including escaped quotes and backslashes) and line breaks so `serde_json`
+/// error line numbers remain accurate.
 ///
 /// An unterminated block comment (`/*` without a matching `*/`) is left intact
 /// so downstream `serde_json` parsing reports a syntax error rather than
 /// silently truncating the document.
 pub fn strip_jsonc_comments(input: &str) -> String {
+    let no_comments = strip_comments_only(input);
+    strip_trailing_commas(&no_comments)
+}
+
+fn strip_comments_only(input: &str) -> String {
     let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -69,4 +75,78 @@ pub fn strip_jsonc_comments(input: &str) -> String {
     }
 
     String::from_utf8(out).expect("JSONC comment stripping preserves UTF-8 validity")
+}
+
+fn strip_trailing_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut in_string = false;
+    let mut last_sig: Option<u8> = None;
+
+    while i < len {
+        if in_string {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < len {
+                out.push('\\');
+                i += 1;
+                let ch = input[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+                last_sig = Some(b'"');
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if bytes[i] == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b',' {
+            // Only drop a trailing comma if it follows an actual element/member
+            // (never turn invalid `[,]`, `{,}`, `[1,,]`, or `{"a":,}` into valid JSON).
+            let precedes_valid_value = !matches!(
+                last_sig,
+                None | Some(b'[') | Some(b'{') | Some(b',') | Some(b':')
+            );
+            if precedes_valid_value {
+                let mut j = i + 1;
+                while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                if j < len && (bytes[j] == b'}' || bytes[j] == b']') {
+                    i += 1;
+                    continue;
+                }
+            }
+            last_sig = Some(b',');
+            out.push(',');
+            i += 1;
+            continue;
+        }
+
+        let b = bytes[i];
+        if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            last_sig = Some(b);
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }

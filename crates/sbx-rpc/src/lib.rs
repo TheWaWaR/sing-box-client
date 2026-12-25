@@ -14,10 +14,11 @@ use sbx_proto::sbxd::{
 use sbx_proto::singbox::{
     ClashMode, ClashModeStatus, CloseConnectionRequest, ConnectionEvents, Groups, Log,
     NetworkQualityTestProgress, NetworkQualityTestRequest, OutboundList, SelectOutboundRequest,
-    SetTailscaleExitNodeRequest, StartedAt, Status, StunTestProgress, StunTestRequest,
-    SubscribeConnectionsRequest, SubscribeStatusRequest, TailscaleLogoutRequest,
-    TailscaleReauthenticateRequest, TailscaleStatusUpdate, UrlTestRequest, Version,
-    VpnAuthResponseSubmission, VpnStatusUpdate, started_service_client::StartedServiceClient,
+    ServiceStatus, SetGroupExpandRequest, SetTailscaleExitNodeRequest, StartedAt, Status,
+    StunTestProgress, StunTestRequest, SubscribeConnectionsRequest, SubscribeStatusRequest,
+    TailscaleLogoutRequest, TailscaleReauthenticateRequest, TailscaleStatusUpdate, UrlTestRequest,
+    Version, VpnAuthResponseSubmission, VpnStatusUpdate,
+    started_service_client::StartedServiceClient,
 };
 use thiserror::Error;
 use tonic::metadata::MetadataValue;
@@ -25,6 +26,14 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
 use tonic::{Request, Streaming};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REMOTE_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const REMOTE_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const REMOTE_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_SYSTEM_SID: &str = "S-1-5-18";
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 
 #[derive(Debug, Error)]
 pub enum RpcError {
@@ -93,6 +102,383 @@ pub fn default_socket_path() -> PathBuf {
     }
 }
 
+/// Returns `true` when `host` is one of the allowed loopback hosts (`127.0.0.1`, `::1`, `[::1]`, `localhost`).
+pub fn is_loopback_remote_host(host: &str) -> bool {
+    let stripped = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim());
+    stripped == "127.0.0.1" || stripped == "::1" || stripped.eq_ignore_ascii_case("localhost")
+}
+
+/// Normalizes and validates a `sing-box` `StartedService` endpoint URL:
+/// - Schemeless `host:port` defaults to `https://host:port`.
+/// - Plaintext `http://` is rejected for non-loopback hosts unless `allow_insecure_http` is
+///   explicitly `true` AND no credentials (`secret` or URL userinfo) are present.
+pub fn normalize_remote_target_url(
+    url: &str,
+    secret: &str,
+    allow_insecure_http: bool,
+) -> Result<String, RpcError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::InvalidUri(url.to_owned()));
+    }
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+
+    let uri: Uri = normalized
+        .parse()
+        .map_err(|_| RpcError::InvalidUri(url.to_owned()))?;
+    let Some(authority) = uri.authority() else {
+        return Err(RpcError::InvalidUri(url.to_owned()));
+    };
+    if !matches!(uri.scheme_str(), Some("http") | Some("https")) {
+        return Err(RpcError::InvalidUri(url.to_owned()));
+    }
+    let Some(host) = uri.host() else {
+        return Err(RpcError::InvalidUri(url.to_owned()));
+    };
+
+    let has_userinfo = authority.as_str().contains('@');
+    if uri.scheme_str() == Some("http") && !is_loopback_remote_host(host) {
+        if !allow_insecure_http || !secret.trim().is_empty() || has_userinfo {
+            return Err(RpcError::InvalidUri(format!(
+                "plaintext http:// is rejected for non-loopback remote host `{host}`; use https:// or a loopback host (127.0.0.1, ::1, localhost)"
+            )));
+        }
+    }
+
+    Ok(normalized)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_authorized_windows_pipe_server_sid(
+    server_user_sid: &str,
+    server_owner_sid: Option<&str>,
+    current_user_sid: &str,
+) -> bool {
+    if server_user_sid.is_empty() || current_user_sid.is_empty() {
+        return false;
+    }
+    server_user_sid.eq_ignore_ascii_case(current_user_sid)
+        || server_user_sid.eq_ignore_ascii_case(WINDOWS_SYSTEM_SID)
+        || server_user_sid.eq_ignore_ascii_case(WINDOWS_ADMINISTRATORS_SID)
+        || server_owner_sid
+            .is_some_and(|owner| owner.eq_ignore_ascii_case(WINDOWS_ADMINISTRATORS_SID))
+}
+
+#[cfg(target_os = "windows")]
+mod windows_pipe_auth {
+    use super::{
+        WINDOWS_ADMINISTRATORS_SID, WINDOWS_SYSTEM_SID, is_authorized_windows_pipe_server_sid,
+    };
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use tokio::net::windows::named_pipe::NamedPipeClient;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const TOKEN_OWNER_CLASS: u32 = 4;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    const SE_KERNEL_OBJECT: u32 = 6;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUserInfo {
+        user: SidAndAttributes,
+    }
+
+    #[repr(C)]
+    struct TokenOwnerInfo {
+        owner: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetNamedPipeServerProcessId(pipe: *mut c_void, server_process_id: *mut u32) -> i32;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(object: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            ppdacl: *mut *mut c_void,
+            ppsacl: *mut *mut c_void,
+            ppsecurity_descriptor: *mut *mut c_void,
+        ) -> u32;
+    }
+
+    struct OwnedHandle(*mut c_void);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned Win32 kernel handle opened by `OpenProcess`/`OpenProcessToken`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct LocalAllocGuard(*mut c_void);
+
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by Win32 (`ConvertSidToStringSidW` or `GetSecurityInfo`).
+                unsafe {
+                    let _ = LocalFree(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    fn sid_ptr_to_string(sid: *mut c_void) -> io::Result<String> {
+        if sid.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "encountered null SID pointer",
+            ));
+        }
+        let mut wide_ptr: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `sid` points to a valid SID in a live buffer; `wide_ptr` is freed via `LocalFree`.
+        let ok = unsafe { ConvertSidToStringSidW(sid, &mut wide_ptr) };
+        if ok == 0 || wide_ptr.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = LocalAllocGuard(wide_ptr.cast());
+        let mut len = 0usize;
+        // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
+        unsafe {
+            while *wide_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(wide_ptr, len);
+            Ok(String::from_utf16_lossy(slice))
+        }
+    }
+
+    fn query_token_info_bytes(token: *mut c_void, info_class: u32) -> io::Result<Vec<u8>> {
+        let mut needed: u32 = 0;
+        // SAFETY: First pass queries required buffer length for `info_class`.
+        let first_ok =
+            unsafe { GetTokenInformation(token, info_class, std::ptr::null_mut(), 0, &mut needed) };
+        if first_ok == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) || needed == 0 {
+                return Err(err);
+            }
+        }
+        let mut buf = vec![0u8; needed as usize];
+        // SAFETY: `buf` is sized to `needed` bytes as reported by `GetTokenInformation`.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                info_class,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buf)
+    }
+
+    fn query_process_token_sids(process_handle: *mut c_void) -> io::Result<(String, Option<String>)> {
+        let mut raw_token: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `process_handle` is a valid process handle or `GetCurrentProcess()`.
+        let ok = unsafe { OpenProcessToken(process_handle, TOKEN_QUERY, &mut raw_token) };
+        if ok == 0 || raw_token.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let token = OwnedHandle(raw_token);
+
+        let user_buf = query_token_info_bytes(token.0, TOKEN_USER_CLASS)?;
+        if user_buf.len() < std::mem::size_of::<TokenUserInfo>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TokenUser buffer smaller than expected",
+            ));
+        }
+        // SAFETY: `user_buf` was populated by `GetTokenInformation(TokenUser)` and remains alive.
+        let user_sid = unsafe {
+            let info = &*(user_buf.as_ptr().cast::<TokenUserInfo>());
+            sid_ptr_to_string(info.user.sid)?
+        };
+
+        let owner_sid = query_token_info_bytes(token.0, TOKEN_OWNER_CLASS)
+            .ok()
+            .and_then(|owner_buf| {
+                if owner_buf.len() < std::mem::size_of::<TokenOwnerInfo>() {
+                    return None;
+                }
+                // SAFETY: `owner_buf` was populated by `GetTokenInformation(TokenOwner)` and remains alive.
+                unsafe {
+                    let info = &*(owner_buf.as_ptr().cast::<TokenOwnerInfo>());
+                    sid_ptr_to_string(info.owner).ok()
+                }
+            });
+
+        Ok((user_sid, owner_sid))
+    }
+
+    fn query_pipe_kernel_owner_sid(pipe_handle: *mut c_void) -> io::Result<String> {
+        let mut owner_sid: *mut c_void = std::ptr::null_mut();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Queries the kernel object owner SID on the opened named pipe handle.
+        let code = unsafe {
+            GetSecurityInfo(
+                pipe_handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        let _sd_guard = LocalAllocGuard(sd);
+        sid_ptr_to_string(owner_sid)
+    }
+
+    pub(super) fn verify_named_pipe_server(
+        client: &NamedPipeClient,
+        path: &Path,
+    ) -> io::Result<()> {
+        // SAFETY: `GetCurrentProcess` returns a constant pseudo-handle requiring no close.
+        let current_proc = unsafe { GetCurrentProcess() };
+        let (current_user_sid, _) = query_process_token_sids(current_proc).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("failed to query current user SID: {e}"),
+            )
+        })?;
+
+        let pipe_handle = client.as_raw_handle();
+        let mut server_pid: u32 = 0;
+        // SAFETY: `pipe_handle` is a live `NamedPipeClient` handle.
+        let ok = unsafe { GetNamedPipeServerProcessId(pipe_handle, &mut server_pid) };
+        if ok == 0 || server_pid == 0 {
+            let err = io::Error::last_os_error();
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing named pipe `{}`: GetNamedPipeServerProcessId failed ({err})",
+                    path.display()
+                ),
+            ));
+        }
+
+        // SAFETY: Opening server process with minimal `PROCESS_QUERY_LIMITED_INFORMATION` rights.
+        let raw_proc =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid) };
+        let token_sids = if raw_proc.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            let proc_handle = OwnedHandle(raw_proc);
+            query_process_token_sids(proc_handle.0)
+        };
+
+        match token_sids {
+            Ok((server_user_sid, server_owner_sid)) => {
+                if !is_authorized_windows_pipe_server_sid(
+                    &server_user_sid,
+                    server_owner_sid.as_deref(),
+                    &current_user_sid,
+                ) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing named pipe `{}`: server PID {server_pid} SID `{server_user_sid}` is not current user `{current_user_sid}`, SYSTEM ({WINDOWS_SYSTEM_SID}), or Administrators ({WINDOWS_ADMINISTRATORS_SID})",
+                            path.display()
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                // Standard users cannot open a Session 0 `NT AUTHORITY\SYSTEM` process token with
+                // `TOKEN_QUERY`; verify via kernel pipe object security descriptor that the pipe
+                // creator/owner SID is `SYSTEM` or `Administrators` (failing closed otherwise).
+                let pipe_owner = query_pipe_kernel_owner_sid(pipe_handle).map_err(|sec_err| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing named pipe `{}`: unable to verify server PID {server_pid} token ({err}) or pipe owner SID ({sec_err})",
+                            path.display()
+                        ),
+                    )
+                })?;
+                if !pipe_owner.eq_ignore_ascii_case(WINDOWS_SYSTEM_SID)
+                    && !pipe_owner.eq_ignore_ascii_case(WINDOWS_ADMINISTRATORS_SID)
+                    && !pipe_owner.eq_ignore_ascii_case(&current_user_sid)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing named pipe `{}`: pipe owner SID `{pipe_owner}` is not current user `{current_user_sid}`, SYSTEM, or Administrators",
+                            path.display()
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            Err(err) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing named pipe `{}`: failed to inspect server PID {server_pid} token ({err})",
+                    path.display()
+                ),
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
     pub inner: DaemonServiceClient<Channel>,
@@ -131,7 +517,7 @@ impl DaemonClient {
                 .await?
         };
 
-        #[cfg(windows)]
+        #[cfg(target_os = "windows")]
         let channel = {
             let path = path.to_path_buf();
             endpoint
@@ -143,7 +529,10 @@ impl DaemonClient {
                         loop {
                             match tokio::net::windows::named_pipe::ClientOptions::new().open(&path)
                             {
-                                Ok(client) => return Ok::<_, std::io::Error>(TokioIo::new(client)),
+                                Ok(client) => {
+                                    windows_pipe_auth::verify_named_pipe_server(&client, &path)?;
+                                    return Ok::<_, std::io::Error>(TokioIo::new(client));
+                                }
                                 Err(err)
                                     if err.raw_os_error() == Some(ERROR_PIPE_BUSY)
                                         && attempts < 40 =>
@@ -263,26 +652,30 @@ pub struct InstanceClient {
 
 impl InstanceClient {
     /// Connects to a `sing-box` >= 1.14 `services[type=api]` (`StartedService`) endpoint.
+    ///
+    /// Schemeless `host:port` defaults to `https://host:port`. Non-loopback plaintext `http://`
+    /// is rejected unless explicitly opted in with no credentials via [`Self::connect_with_options`].
     pub async fn connect(url: &str, secret: &str) -> Result<Self, RpcError> {
-        let trimmed = url.trim();
-        if trimmed.is_empty() {
-            return Err(RpcError::InvalidUri(url.to_owned()));
-        }
-        let normalized = if trimmed.contains("://") {
-            trimmed.to_owned()
-        } else {
-            format!("http://{trimmed}")
-        };
+        Self::connect_with_options(url, secret, false).await
+    }
 
+    /// Connects to a Remote `sing-box` `StartedService` Target enforcing TLS on non-loopback hosts.
+    pub async fn connect_remote(url: &str, secret: &str) -> Result<Self, RpcError> {
+        Self::connect_with_options(url, secret, false).await
+    }
+
+    /// Connects to a `sing-box` `StartedService` endpoint, allowing plaintext `http://` on
+    /// non-loopback hosts only when `allow_insecure_http` is `true` and no credentials are used.
+    pub async fn connect_with_options(
+        url: &str,
+        secret: &str,
+        allow_insecure_http: bool,
+    ) -> Result<Self, RpcError> {
+        let normalized = normalize_remote_target_url(url, secret, allow_insecure_http)?;
         let uri: Uri = normalized
             .parse()
             .map_err(|_| RpcError::InvalidUri(url.to_owned()))?;
         let is_https = uri.scheme_str() == Some("https");
-        if uri.authority().is_none()
-            || !matches!(uri.scheme_str(), Some("http") | Some("https"))
-        {
-            return Err(RpcError::InvalidUri(url.to_owned()));
-        }
 
         // Validate secret eagerly if provided so invalid header characters fail fast.
         if !secret.is_empty() {
@@ -293,7 +686,11 @@ impl InstanceClient {
 
         let mut endpoint = Endpoint::from_shared(normalized)
             .map_err(|e| RpcError::InvalidUri(e.to_string()))?
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT);
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .tcp_keepalive(Some(REMOTE_TCP_KEEPALIVE))
+            .http2_keep_alive_interval(REMOTE_HTTP2_KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(REMOTE_HTTP2_KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true);
 
         if is_https {
             endpoint = endpoint.tls_config(ClientTlsConfig::new().with_webpki_roots())?;
@@ -326,6 +723,26 @@ impl InstanceClient {
     pub async fn get_started_at(&mut self) -> Result<StartedAt, RpcError> {
         let req = self.authorized_request(())?;
         Ok(self.inner.get_started_at(req).await?.into_inner())
+    }
+
+    pub async fn subscribe_service_status(
+        &mut self,
+    ) -> Result<Streaming<ServiceStatus>, RpcError> {
+        let req = self.authorized_request(())?;
+        Ok(self.inner.subscribe_service_status(req).await?.into_inner())
+    }
+
+    pub async fn set_group_expand(
+        &mut self,
+        group_tag: impl Into<String>,
+        is_expand: bool,
+    ) -> Result<(), RpcError> {
+        let req = self.authorized_request(SetGroupExpandRequest {
+            group_tag: group_tag.into(),
+            is_expand,
+        })?;
+        self.inner.set_group_expand(req).await?;
+        Ok(())
     }
 
     pub async fn subscribe_status(&mut self, interval: i64) -> Result<Streaming<Status>, RpcError> {
@@ -530,7 +947,7 @@ pub async fn connect_target(target: &TargetConfig) -> Result<TargetClient, RpcEr
             Ok(TargetClient::Local { daemon, instance })
         }
         TargetConfig::Remote { url, secret, .. } => {
-            let instance = InstanceClient::connect(url, secret).await?;
+            let instance = InstanceClient::connect_remote(url, secret).await?;
             Ok(TargetClient::Remote { instance })
         }
     }
@@ -615,5 +1032,85 @@ mod tests {
         );
         assert_eq!(sanitize_pipe_username(Some("///")), "default");
         assert_eq!(sanitize_pipe_username(None), "default");
+    }
+
+    #[tokio::test]
+    async fn remote_url_defaults_schemeless_to_https_and_enforces_tls_on_non_loopback() {
+        // Schemeless host:port defaults to https://
+        assert_eq!(
+            normalize_remote_target_url("edge.example.com:9090", "token", false)
+                .expect("schemeless defaults to https"),
+            "https://edge.example.com:9090"
+        );
+        assert_eq!(
+            normalize_remote_target_url("127.0.0.1:9090", "", false)
+                .expect("schemeless loopback defaults to https"),
+            "https://127.0.0.1:9090"
+        );
+
+        // Explicit http:// allowed on loopback hosts (127.0.0.1, ::1, [::1], localhost)
+        for loopback in [
+            "http://127.0.0.1:9090",
+            "http://[::1]:9090",
+            "http://localhost:9090",
+            "http://LOCALHOST:9090",
+        ] {
+            assert_eq!(
+                normalize_remote_target_url(loopback, "sec", false)
+                    .expect("loopback http allowed"),
+                loopback
+            );
+        }
+
+        // Plaintext http:// rejected for non-loopback hosts with or without secret by default
+        assert!(matches!(
+            normalize_remote_target_url("http://edge.example.com:9090", "sec", false),
+            Err(RpcError::InvalidUri(_))
+        ));
+        assert!(matches!(
+            normalize_remote_target_url("http://edge.example.com:9090", "", false),
+            Err(RpcError::InvalidUri(_))
+        ));
+        assert!(matches!(
+            InstanceClient::connect_remote("http://203.0.113.10:9090", "").await,
+            Err(RpcError::InvalidUri(_))
+        ));
+
+        // Explicit opt-in allows plaintext http:// ONLY when no secret or userinfo credentials exist
+        assert_eq!(
+            normalize_remote_target_url("http://203.0.113.10:9090", "", true)
+                .expect("explicit opt-in without credentials"),
+            "http://203.0.113.10:9090"
+        );
+        assert!(matches!(
+            normalize_remote_target_url("http://203.0.113.10:9090", "secret", true),
+            Err(RpcError::InvalidUri(_))
+        ));
+        assert!(matches!(
+            normalize_remote_target_url("http://alice:pass@203.0.113.10:9090", "", true),
+            Err(RpcError::InvalidUri(_))
+        ));
+    }
+
+    #[test]
+    fn windows_pipe_server_sid_policy_accepts_only_user_system_or_admin() {
+        let alice = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        let bob = "S-1-5-21-3623811015-3361044348-30300820-1014";
+
+        // Same user SID allowed
+        assert!(is_authorized_windows_pipe_server_sid(alice, None, alice));
+        // NT AUTHORITY\SYSTEM allowed
+        assert!(is_authorized_windows_pipe_server_sid("S-1-5-18", None, alice));
+        // BUILTIN\Administrators as TokenUser or elevated TokenOwner allowed
+        assert!(is_authorized_windows_pipe_server_sid("S-1-5-32-544", None, alice));
+        assert!(is_authorized_windows_pipe_server_sid(
+            bob,
+            Some("S-1-5-32-544"),
+            alice
+        ));
+        // Different non-elevated local user rejected (pipe squatting defense)
+        assert!(!is_authorized_windows_pipe_server_sid(bob, Some(bob), alice));
+        assert!(!is_authorized_windows_pipe_server_sid(bob, None, alice));
+        assert!(!is_authorized_windows_pipe_server_sid("", None, alice));
     }
 }

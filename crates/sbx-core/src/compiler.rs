@@ -36,6 +36,10 @@ pub enum CompileError {
     InvalidPassthroughConfig,
     #[error("tier 3 deprecated sing-box configuration rejected: {0}")]
     DeprecatedConfig(String),
+    #[error("unsafe host execution field rejected at `{pointer}`: {reason}")]
+    UnsafeHostExecution { pointer: String, reason: String },
+    #[error("unknown outbound/endpoint tag `{tag}` referenced in {context}")]
+    UnknownOutboundTag { tag: String, context: String },
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +49,7 @@ pub struct CompileOptions {
     pub managed_api_listen: String,
     pub managed_api_port: u16,
     pub managed_api_secret: String,
+    pub disabled_sources: BTreeSet<EntityId>,
 }
 
 impl Default for CompileOptions {
@@ -55,6 +60,7 @@ impl Default for CompileOptions {
             managed_api_listen: "127.0.0.1".to_owned(),
             managed_api_port: 0,
             managed_api_secret: String::new(),
+            disabled_sources: BTreeSet::new(),
         }
     }
 }
@@ -112,6 +118,9 @@ pub fn compile_profile(input: &CompileInput<'_>) -> Result<CompiledConfig, Compi
         inject_managed_api(&mut doc, &input.options, &mut source_map);
     }
 
+    populate_source_map_tags(&doc, &mut source_map);
+
+    reject_host_execution_fields(&doc)?;
     detect_detour_cycles(&doc)?;
 
     let deprecated = sbx_schema::check_tier3_deprecated(&doc);
@@ -141,65 +150,89 @@ pub fn compile_profile(input: &CompileInput<'_>) -> Result<CompiledConfig, Compi
     })
 }
 
-/// Parses sing-box check or schema error text (e.g. `outbounds[2]`, `route.rules[1]`,
-/// or `/route/rules/1`) into an RFC 6901 pointer and attributes it via `source_map`.
+/// Parses sing-box check, runtime, or schema error text (e.g. `outbounds[2]`, `outbound[0]`,
+/// `outbound/vless[sub1/hk-1]`, `rule-set[0]`, `route.rules[1]`, or `/route/rules/1`) into an
+/// RFC 6901 pointer and attributes it via `source_map`.
 pub fn attribute_error<'a>(source_map: &'a SourceMap, error_text: &str) -> Option<&'a SourceOrigin> {
     const TOP_LEVEL_SECTIONS: &str = "outbounds|endpoints|inbounds|route|dns|services|experimental|log|ntp|certificate_providers|certificate|http_clients|network_namespaces";
+    const FLEX_HEADS: &str = "outbounds?|endpoints?|inbounds?|route|dns|services?|experimental|log|ntp|certificate[-_]providers?|certificate|http[-_]clients?|network[-_]namespaces?|rule[-_]sets?|rules?|servers?";
 
-    // 1. Collect candidate RFC 6901 pointers from both `/section/...` and `section[0].field` forms.
+    let lower_text = error_text.to_ascii_lowercase();
+    let dns_context = lower_text.contains("dns");
+
+    // 1. Collect candidate RFC 6901 pointers from `/section/...` and `section[/subtype][idx_or_tag].field` forms.
     let ptr_re = Regex::new(&format!(
         r"(/(?:{TOP_LEVEL_SECTIONS})(?:/[A-Za-z0-9_.~%-]+)*)"
     ))
     .expect("valid static regex");
 
-    let dot_re = Regex::new(&format!(
-        r"(?:^|[\s:,(\x22'`\[])((?:{TOP_LEVEL_SECTIONS})(?:\[\d+\]|\.[A-Za-z0-9_-]+)+|(?:{TOP_LEVEL_SECTIONS})\[\d+\])"
+    let flex_re = Regex::new(&format!(
+        r"(?:^|[\s:,(\x22'`])((?:{FLEX_HEADS})(?:/[A-Za-z0-9_-]+)?(?:\[[^\[\]\r\n]+\]|\.[A-Za-z0-9_-]+)+)"
     ))
     .expect("valid static regex");
 
-    let mut candidates: Vec<String> = Vec::new();
+    let mut candidates: Vec<(bool, String)> = Vec::new();
     for cap in ptr_re.captures_iter(error_text) {
         if let Some(m) = cap.get(1) {
             let trimmed = m.as_str().trim_end_matches(['.', ':', ',', ';']);
             if !trimmed.is_empty() {
-                candidates.push(trimmed.to_owned());
+                candidates.push((false, trimmed.to_owned()));
             }
         }
     }
-    for cap in dot_re.captures_iter(error_text) {
+    for cap in flex_re.captures_iter(error_text) {
         if let Some(m) = cap.get(1) {
-            if let Some(ptr) = dot_bracket_path_to_pointer(m.as_str()) {
-                candidates.push(ptr);
-            }
+            let ptrs = flex_path_to_pointers(m.as_str(), dns_context, source_map);
+            candidates.extend(ptrs);
         }
     }
 
-    // Prefer the most specific pointer (deepest path) that resolves in `source_map`.
-    candidates.sort_by(|a, b| {
-        let depth_a = a.matches('/').count();
-        let depth_b = b.matches('/').count();
-        depth_b.cmp(&depth_a).then_with(|| b.len().cmp(&a.len()))
+    // Prefer non-root matches over root `""`, primary over alt fallback, and deeper paths first.
+    candidates.sort_by(|(alt_a, a), (alt_b, b)| {
+        let non_root_a = lookup_non_root(source_map, a).is_some();
+        let non_root_b = lookup_non_root(source_map, b).is_some();
+        non_root_b
+            .cmp(&non_root_a)
+            .then_with(|| alt_a.cmp(alt_b))
+            .then_with(|| {
+                let depth_a = a.matches('/').count();
+                let depth_b = b.matches('/').count();
+                depth_b.cmp(&depth_a)
+            })
     });
 
-    for candidate in &candidates {
+    for (_, candidate) in &candidates {
         if let Some(origin) = source_map.lookup(candidate) {
             return Some(origin);
         }
     }
 
-    // 2. Fallback: bare top-level section mentions followed by colon/space (e.g. `log: invalid level`).
-    let bare_re = Regex::new(&format!(r"(?:^|[\s,(])({TOP_LEVEL_SECTIONS})(?:[:\s]|$)"))
-        .expect("valid static regex");
-    for cap in bare_re.captures_iter(error_text) {
-        if let Some(m) = cap.get(1) {
-            let ptr = format!("/{}", m.as_str());
-            if let Some(origin) = source_map.lookup(&ptr) {
-                return Some(origin);
-            }
+    // 2. Fallback: section-qualified `[<tag>]` expressions (e.g. `outbound[sub1/landing]`).
+    let section_tag_re = Regex::new(&format!(
+        r"(?:^|[\s:,(\x22'`])(?:{FLEX_HEADS})(?:/[A-Za-z0-9_-]+)?\[([^\[\]\r\n]+)\]"
+    ))
+    .expect("valid static regex");
+    for cap in section_tag_re.captures_iter(error_text) {
+        if let Some(tag_match) = cap.get(1)
+            && let Some(origin) = source_map.lookup_tag(tag_match.as_str().trim())
+        {
+            return Some(origin);
         }
     }
 
-    // 3. Fallback for arbitrary RFC 6901 pointers explicitly present in `source_map` (excluding `""`).
+    // 3. Fallback: bare top-level section mentions followed by colon/space (e.g. `log: invalid level`, `route: ...`).
+    let bare_re = Regex::new(&format!(r"(?:^|[\s,(])({FLEX_HEADS})(?:[:\s]|$)"))
+        .expect("valid static regex");
+    for cap in bare_re.captures_iter(error_text) {
+        if let Some(m) = cap.get(1)
+            && let Some((base_ptr, _)) = normalize_head_segment(m.as_str(), dns_context)
+            && let Some(origin) = source_map.lookup(base_ptr)
+        {
+            return Some(origin);
+        }
+    }
+
+    // 4. Fallback for arbitrary RFC 6901 pointers explicitly present in `source_map` (excluding `""`).
     let any_ptr_re =
         Regex::new(r"(/[A-Za-z0-9_.~%-]+(?:/[A-Za-z0-9_.~%-]+)*)").expect("valid static regex");
     for cap in any_ptr_re.captures_iter(error_text) {
@@ -208,6 +241,24 @@ pub fn attribute_error<'a>(source_map: &'a SourceMap, error_text: &str) -> Optio
             if let Some(origin) = lookup_non_root(source_map, trimmed) {
                 return Some(origin);
             }
+        }
+    }
+
+    // 5. Fallback: bare `[<compiled_tag>]` reverse lookup (ignoring log level timestamps like `FATAL[0000]`).
+    let bracket_tag_re =
+        Regex::new(r"([A-Za-z]*)\[([^\[\]\r\n]+)\]").expect("valid static regex");
+    for cap in bracket_tag_re.captures_iter(error_text) {
+        let prefix = cap.get(1).map_or("", |m| m.as_str());
+        if matches!(
+            prefix,
+            "FATAL" | "ERROR" | "WARN" | "WARNING" | "INFO" | "DEBUG" | "TRACE" | "PANIC"
+        ) {
+            continue;
+        }
+        if let Some(tag_match) = cap.get(2)
+            && let Some(origin) = source_map.lookup_tag(tag_match.as_str().trim())
+        {
+            return Some(origin);
         }
     }
 
@@ -233,46 +284,143 @@ fn lookup_non_root<'a>(source_map: &'a SourceMap, pointer: &str) -> Option<&'a S
     None
 }
 
-fn dot_bracket_path_to_pointer(raw: &str) -> Option<String> {
-    let mut pointer = String::new();
-    let mut chars = raw.chars().peekable();
+fn normalize_head_segment(raw_head: &str, dns_context: bool) -> Option<(&'static str, Option<&'static str>)> {
+    let head_only = raw_head
+        .split_once('/')
+        .map_or(raw_head, |(h, _)| h)
+        .to_ascii_lowercase();
+    let has_subtype = raw_head.contains('/');
+    match head_only.as_str() {
+        "outbounds" | "outbound" => Some(("/outbounds", None)),
+        "endpoints" | "endpoint" => Some(("/endpoints", None)),
+        "inbounds" | "inbound" => Some(("/inbounds", None)),
+        "route" => Some(("/route", None)),
+        "dns" => {
+            if has_subtype {
+                // `dns/https[dns-remote]` or `dns/local[0]` targets `/dns/servers`
+                Some(("/dns/servers", None))
+            } else {
+                Some(("/dns", None))
+            }
+        }
+        "services" | "service" => Some(("/services", None)),
+        "experimental" => Some(("/experimental", None)),
+        "log" => Some(("/log", None)),
+        "ntp" => Some(("/ntp", None)),
+        "certificate" => Some(("/certificate", None)),
+        "certificate_providers"
+        | "certificate_provider"
+        | "certificate-providers"
+        | "certificate-provider" => Some(("/certificate_providers", None)),
+        "http_clients" | "http_client" | "http-clients" | "http-client" => {
+            Some(("/http_clients", None))
+        }
+        "network_namespaces"
+        | "network_namespace"
+        | "network-namespaces"
+        | "network-namespace" => Some(("/network_namespaces", None)),
+        "rule_set" | "rule-set" | "rule_sets" | "rule-sets" => Some(("/route/rule_set", None)),
+        "rules" | "rule" => {
+            if dns_context {
+                Some(("/dns/rules", Some("/route/rules")))
+            } else {
+                Some(("/route/rules", Some("/dns/rules")))
+            }
+        }
+        "servers" | "server" => Some(("/dns/servers", None)),
+        _ => None,
+    }
+}
+
+fn normalize_child_segment<'a>(current_pointer: &str, seg: &'a str) -> &'a str {
+    match (current_pointer, seg) {
+        ("/route", "rule-set" | "rule_sets" | "rule-sets") => "rule_set",
+        ("/route" | "/dns", "rule") => "rules",
+        ("/dns", "server") => "servers",
+        _ => seg,
+    }
+}
+
+fn flex_path_to_pointers(
+    raw: &str,
+    dns_context: bool,
+    source_map: &SourceMap,
+) -> Vec<(bool, String)> {
+    let split_pos = raw.find(['.', '[']).unwrap_or(raw.len());
+    let head = &raw[..split_pos];
+    let rest = &raw[split_pos..];
+
+    let Some((primary_base, alt_base)) = normalize_head_segment(head, dns_context) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    if let Some(p) = build_flex_pointer(primary_base, rest, source_map) {
+        out.push((false, p));
+    }
+    if let Some(alt) = alt_base
+        && let Some(p) = build_flex_pointer(alt, rest, source_map)
+    {
+        out.push((true, p));
+    }
+    out
+}
+
+fn build_flex_pointer(base: &str, rest: &str, source_map: &SourceMap) -> Option<String> {
+    let mut pointer = base.to_owned();
+    let mut chars = rest.chars();
     let mut seg = String::new();
 
     while let Some(ch) = chars.next() {
         match ch {
             '.' => {
                 if !seg.is_empty() {
+                    let norm = normalize_child_segment(&pointer, &seg);
                     pointer.push('/');
-                    pointer.push_str(&escape_json_pointer_token(&seg));
+                    pointer.push_str(&escape_json_pointer_token(norm));
                     seg.clear();
                 }
             }
             '[' => {
                 if !seg.is_empty() {
+                    let bare_seg = seg.split_once('/').map_or(seg.as_str(), |(h, _)| h);
+                    let norm = normalize_child_segment(&pointer, bare_seg);
                     pointer.push('/');
-                    pointer.push_str(&escape_json_pointer_token(&seg));
+                    pointer.push_str(&escape_json_pointer_token(norm));
                     seg.clear();
                 }
-                let mut idx = String::new();
-                while let Some(&next) = chars.peek() {
-                    chars.next();
+                let mut inner = String::new();
+                let mut closed = false;
+                for next in chars.by_ref() {
                     if next == ']' {
+                        closed = true;
                         break;
                     }
-                    idx.push(next);
+                    inner.push(next);
                 }
-                if idx.is_empty() || !idx.chars().all(|c| c.is_ascii_digit()) {
+                let trimmed = inner.trim();
+                if !closed || trimmed.is_empty() {
                     return None;
                 }
-                pointer.push('/');
-                pointer.push_str(&idx);
+                if trimmed.chars().all(|c| c.is_ascii_digit()) {
+                    pointer.push('/');
+                    pointer.push_str(trimmed);
+                } else if let Some(resolved_ptr) = source_map.pointer_for_tag(trimmed) {
+                    pointer = resolved_ptr.to_owned();
+                } else {
+                    return None;
+                }
             }
             _ => seg.push(ch),
         }
     }
     if !seg.is_empty() {
-        pointer.push('/');
-        pointer.push_str(&escape_json_pointer_token(&seg));
+        let trimmed_seg = seg.trim_end_matches(['.', ':', ',', ';']);
+        if !trimmed_seg.is_empty() {
+            let norm = normalize_child_segment(&pointer, trimmed_seg);
+            pointer.push('/');
+            pointer.push_str(&escape_json_pointer_token(norm));
+        }
     }
     if pointer.is_empty() {
         None
@@ -299,6 +447,9 @@ fn compile_composed(
 
     let mut resolved_snapshots = Vec::with_capacity(sources.len());
     for src_id in sources {
+        if input.options.disabled_sources.contains(src_id) {
+            continue;
+        }
         let snap = input
             .snapshots
             .get(src_id)
@@ -306,7 +457,8 @@ fn compile_composed(
         resolved_snapshots.push((src_id, snap));
     }
 
-    // 1. Sources: namespace & deduplicate outbounds and endpoints in profile order.
+    // 1. Sources: namespace & deduplicate outbounds and endpoints in profile order,
+    //    then rewrite intra-Source `detour` fields to their namespaced compiled tags.
     let mut outbounds: Vec<Value> = Vec::new();
     let mut outbound_meta: Vec<Option<NodeMeta>> = Vec::new();
     let mut endpoints: Vec<Value> = Vec::new();
@@ -315,6 +467,10 @@ fn compile_composed(
     let mut used_tags: BTreeSet<String> = BTreeSet::new();
 
     for (src_id, snap) in &resolved_snapshots {
+        let ob_start = outbounds.len();
+        let ep_start = endpoints.len();
+        let mut raw_to_compiled: HashMap<String, String> = HashMap::new();
+
         for (raw_idx, item) in snap.outbounds.iter().enumerate() {
             let Some(mut obj) = item.as_object().cloned() else {
                 diagnostics.push(CompileDiagnostic {
@@ -342,6 +498,9 @@ fn compile_composed(
                 &mut used_tags,
                 diagnostics,
             );
+            raw_to_compiled
+                .entry(raw_tag.clone())
+                .or_insert_with(|| compiled_tag.clone());
             let node_type = obj
                 .get("type")
                 .and_then(Value::as_str)
@@ -355,10 +514,12 @@ fn compile_composed(
                 source_id: Some((*src_id).clone()),
                 raw_tag: Some(raw_tag),
                 compiled_tag: compiled_tag.clone(),
-                node_type,
+                node_type: node_type.clone(),
                 is_endpoint: false,
             };
-            source_nodes.push(meta.clone());
+            if is_proxy_candidate_type(&node_type) {
+                source_nodes.push(meta.clone());
+            }
             outbound_meta.push(if is_group { None } else { Some(meta) });
 
             source_map.record(
@@ -398,6 +559,9 @@ fn compile_composed(
                 &mut used_tags,
                 diagnostics,
             );
+            raw_to_compiled
+                .entry(raw_tag.clone())
+                .or_insert_with(|| compiled_tag.clone());
             let node_type = obj
                 .get("type")
                 .and_then(Value::as_str)
@@ -424,6 +588,13 @@ fn compile_composed(
                     detail: Some(compiled_tag),
                 },
             );
+        }
+
+        for ob in &mut outbounds[ob_start..] {
+            rewrite_intra_source_detour(ob, &raw_to_compiled);
+        }
+        for ep in &mut endpoints[ep_start..] {
+            rewrite_intra_source_detour(ep, &raw_to_compiled);
         }
     }
 
@@ -543,6 +714,7 @@ fn compile_composed(
                 spec,
                 &source_nodes,
                 &all_known_tags,
+                &input.options.disabled_sources,
                 &pointer,
                 &origin,
                 diagnostics,
@@ -558,6 +730,8 @@ fn compile_composed(
         apply_detour_bindings(
             &gm.detour_bindings,
             &module.id,
+            &all_known_tags,
+            &input.options.disabled_sources,
             &mut outbounds,
             &outbound_meta,
             &mut endpoints,
@@ -745,6 +919,29 @@ fn compile_passthrough(
     );
 
     let mut replaced_base_ingress = false;
+    let all_overlay_group_tags: BTreeSet<String> = resolved_overlays
+        .iter()
+        .filter_map(|m| match &m.payload {
+            ModulePayload::Groups(gm) => Some(gm),
+            _ => None,
+        })
+        .flat_map(|gm| {
+            gm.groups
+                .iter()
+                .map(|g| g.tag.clone())
+                .chain(
+                    gm.extra_outbounds
+                        .iter()
+                        .filter_map(|o| o.as_object()?.get("tag")?.as_str().map(str::to_owned)),
+                )
+                .chain(
+                    gm.extra_endpoints
+                        .iter()
+                        .filter_map(|e| e.as_object()?.get("tag")?.as_str().map(str::to_owned)),
+                )
+                .filter(|t| !t.is_empty())
+        })
+        .collect();
 
     for module in &resolved_overlays {
         match &module.payload {
@@ -783,7 +980,15 @@ fn compile_passthrough(
                 apply_patch_module(&mut doc, patch, &origin, source_map)?;
             }
             ModulePayload::Groups(gm) => {
-                merge_groups_into_doc(&mut doc, gm, module, source_map, diagnostics)?;
+                merge_groups_into_doc(
+                    &mut doc,
+                    gm,
+                    module,
+                    &all_overlay_group_tags,
+                    &input.options.disabled_sources,
+                    source_map,
+                    diagnostics,
+                )?;
             }
             ModulePayload::Routing(routing) => {
                 merge_routing_into_doc(&mut doc, routing, module, source_map);
@@ -800,10 +1005,13 @@ fn compile_passthrough(
     Ok(doc)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_groups_into_doc(
     doc: &mut Value,
     gm: &GroupsModule,
     module: &Module,
+    overlay_known_tags: &BTreeSet<String>,
+    disabled_sources: &BTreeSet<EntityId>,
     source_map: &mut SourceMap,
     diagnostics: &mut Vec<CompileDiagnostic>,
 ) -> Result<(), CompileError> {
@@ -818,12 +1026,88 @@ fn merge_groups_into_doc(
         _ => Vec::new(),
     };
 
-    let mut candidate_nodes: Vec<NodeMeta> = Vec::new();
-    let mut outbound_meta: Vec<Option<NodeMeta>> = Vec::new();
-    let mut endpoint_meta: Vec<Option<NodeMeta>> = Vec::new();
-    let mut known_tags: BTreeSet<String> = BTreeSet::new();
+    let planned_group_tags: BTreeSet<&str> = gm.groups.iter().map(|g| g.tag.as_str()).collect();
+    let base_outbound_count = outbounds.len();
+    let base_endpoint_count = endpoints.len();
 
-    for ob in &outbounds {
+    // Upsert extra_outbounds in-place by matching `tag` so overlaying `direct` (or a custom node)
+    // onto an existing Passthrough config never creates duplicate outbound tags.
+    for extra in &gm.extra_outbounds {
+        let tag = extra
+            .as_object()
+            .and_then(|o| o.get("tag"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let existing_idx = if tag.is_empty() {
+            None
+        } else {
+            outbounds.iter().position(|ob| {
+                ob.as_object()
+                    .and_then(|o| o.get("tag"))
+                    .and_then(Value::as_str)
+                    == Some(tag.as_str())
+            })
+        };
+        let idx = match existing_idx {
+            Some(i) => {
+                remove_source_map_prefix(source_map, &format!("/outbounds/{i}"));
+                outbounds[i] = extra.clone();
+                i
+            }
+            None => {
+                let i = outbounds.len();
+                outbounds.push(extra.clone());
+                i
+            }
+        };
+        source_map.record(
+            format!("/outbounds/{idx}"),
+            module_origin(module, "groups:extra_outbound"),
+        );
+    }
+
+    for extra in &gm.extra_endpoints {
+        let tag = extra
+            .as_object()
+            .and_then(|o| o.get("tag"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let existing_idx = if tag.is_empty() {
+            None
+        } else {
+            endpoints.iter().position(|ep| {
+                ep.as_object()
+                    .and_then(|o| o.get("tag"))
+                    .and_then(Value::as_str)
+                    == Some(tag.as_str())
+            })
+        };
+        let idx = match existing_idx {
+            Some(i) => {
+                remove_source_map_prefix(source_map, &format!("/endpoints/{i}"));
+                endpoints[i] = extra.clone();
+                i
+            }
+            None => {
+                let i = endpoints.len();
+                endpoints.push(extra.clone());
+                i
+            }
+        };
+        source_map.record(
+            format!("/endpoints/{idx}"),
+            module_origin(module, "groups:extra_endpoint"),
+        );
+    }
+
+    let mut candidate_nodes: Vec<NodeMeta> = Vec::new();
+    let mut outbound_meta: Vec<Option<NodeMeta>> = Vec::with_capacity(outbounds.len());
+    let mut endpoint_meta: Vec<Option<NodeMeta>> = Vec::with_capacity(endpoints.len());
+    let mut known_tags: BTreeSet<String> = overlay_known_tags.clone();
+
+    for (idx, ob) in outbounds.iter().enumerate() {
         let tag = ob
             .as_object()
             .and_then(|o| o.get("tag"))
@@ -845,16 +1129,21 @@ fn merge_groups_into_doc(
             let meta = NodeMeta {
                 source_id: None,
                 raw_tag: None,
-                compiled_tag: tag,
-                node_type,
+                compiled_tag: tag.clone(),
+                node_type: node_type.clone(),
                 is_endpoint: false,
             };
-            candidate_nodes.push(meta.clone());
+            if idx < base_outbound_count
+                && is_proxy_candidate_type(&node_type)
+                && !planned_group_tags.contains(tag.as_str())
+            {
+                candidate_nodes.push(meta.clone());
+            }
             outbound_meta.push(Some(meta));
         }
     }
 
-    for ep in &endpoints {
+    for (idx, ep) in endpoints.iter().enumerate() {
         let tag = ep
             .as_object()
             .and_then(|o| o.get("tag"))
@@ -877,74 +1166,10 @@ fn merge_groups_into_doc(
             node_type,
             is_endpoint: true,
         };
-        candidate_nodes.push(meta.clone());
+        if idx < base_endpoint_count {
+            candidate_nodes.push(meta.clone());
+        }
         endpoint_meta.push(Some(meta));
-    }
-
-    for extra in &gm.extra_outbounds {
-        let idx = outbounds.len();
-        let tag = extra
-            .as_object()
-            .and_then(|o| o.get("tag"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let node_type = extra
-            .as_object()
-            .and_then(|o| o.get("type"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if !tag.is_empty() {
-            known_tags.insert(tag.clone());
-        }
-        outbounds.push(extra.clone());
-        outbound_meta.push(if matches!(node_type.as_str(), "selector" | "urltest") {
-            None
-        } else {
-            Some(NodeMeta {
-                source_id: None,
-                raw_tag: None,
-                compiled_tag: tag,
-                node_type,
-                is_endpoint: false,
-            })
-        });
-        source_map.record(
-            format!("/outbounds/{idx}"),
-            module_origin(module, "groups:extra_outbound"),
-        );
-    }
-
-    for extra in &gm.extra_endpoints {
-        let idx = endpoints.len();
-        let tag = extra
-            .as_object()
-            .and_then(|o| o.get("tag"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let node_type = extra
-            .as_object()
-            .and_then(|o| o.get("type"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if !tag.is_empty() {
-            known_tags.insert(tag.clone());
-        }
-        endpoints.push(extra.clone());
-        endpoint_meta.push(Some(NodeMeta {
-            source_id: None,
-            raw_tag: None,
-            compiled_tag: tag,
-            node_type,
-            is_endpoint: true,
-        }));
-        source_map.record(
-            format!("/endpoints/{idx}"),
-            module_origin(module, "groups:extra_endpoint"),
-        );
     }
 
     for spec in &gm.groups {
@@ -952,25 +1177,43 @@ fn merge_groups_into_doc(
     }
 
     for spec in &gm.groups {
-        let idx = outbounds.len();
+        let existing_idx = outbounds.iter().position(|ob| {
+            ob.as_object()
+                .and_then(|o| o.get("tag"))
+                .and_then(Value::as_str)
+                == Some(spec.tag.as_str())
+        });
+        let idx = existing_idx.unwrap_or(outbounds.len());
         let pointer = format!("/outbounds/{idx}");
         let origin = module_origin(module, &format!("groups:{}", spec.tag));
         let group_val = expand_group_spec(
             spec,
             &candidate_nodes,
             &known_tags,
+            disabled_sources,
             &pointer,
             &origin,
             diagnostics,
         )?;
-        outbounds.push(group_val);
-        outbound_meta.push(None);
+        match existing_idx {
+            Some(i) => {
+                remove_source_map_prefix(source_map, &pointer);
+                outbounds[i] = group_val;
+                outbound_meta[i] = None;
+            }
+            None => {
+                outbounds.push(group_val);
+                outbound_meta.push(None);
+            }
+        }
         source_map.record(pointer, origin);
     }
 
     apply_detour_bindings(
         &gm.detour_bindings,
         &module.id,
+        &known_tags,
+        disabled_sources,
         &mut outbounds,
         &outbound_meta,
         &mut endpoints,
@@ -1002,6 +1245,13 @@ fn merge_routing_into_doc(
     }
     let route_obj = route.as_object_mut().expect("ensured object");
     let origin = module_origin(module, "routing");
+    if !routing.options.is_empty()
+        || !routing.rules.is_empty()
+        || !routing.rule_set.is_empty()
+        || routing.final_outbound.is_some()
+    {
+        source_map.record("/route", origin.clone());
+    }
 
     for (k, v) in &routing.options {
         route_obj.insert(k.clone(), v.clone());
@@ -1047,6 +1297,13 @@ fn merge_dns_into_doc(
     }
     let dns_obj = dns_val.as_object_mut().expect("ensured object");
     let origin = module_origin(module, "dns");
+    if !dns.options.is_empty()
+        || !dns.servers.is_empty()
+        || !dns.rules.is_empty()
+        || dns.final_server.is_some()
+    {
+        source_map.record("/dns", origin.clone());
+    }
 
     for (k, v) in &dns.options {
         dns_obj.insert(k.clone(), v.clone());
@@ -1138,6 +1395,7 @@ fn merge_infra_into_doc(
             *exp = Value::Object(Map::new());
         }
         let exp_obj = exp.as_object_mut().expect("ensured object");
+        source_map.record("/experimental", origin.clone());
         if let Some(cf) = &infra.cache_file {
             exp_obj.insert("cache_file".to_owned(), cf.clone());
             source_map.record("/experimental/cache_file", origin.clone());
@@ -1243,10 +1501,48 @@ fn allocate_source_tag(
     }
 }
 
+fn is_proxy_candidate_type(node_type: &str) -> bool {
+    !matches!(
+        node_type,
+        "selector" | "urltest" | "direct" | "block" | "dns"
+    )
+}
+
+fn rewrite_intra_source_detour(node: &mut Value, raw_to_compiled: &HashMap<String, String>) {
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    let Some(raw_detour) = obj
+        .get("detour")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if let Some(mapped) = raw_to_compiled.get(raw_detour) {
+        obj.insert("detour".to_owned(), Value::String(mapped.clone()));
+    }
+}
+
+fn is_disabled_source_tag(tag: &str, disabled_sources: &BTreeSet<EntityId>) -> bool {
+    if disabled_sources.is_empty() {
+        return false;
+    }
+    let Some((prefix, _)) = tag.split_once('/') else {
+        return false;
+    };
+    EntityId::new(prefix)
+        .ok()
+        .is_some_and(|id| disabled_sources.contains(&id))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn expand_group_spec(
     spec: &GroupSpec,
     candidates: &[NodeMeta],
     all_known_tags: &BTreeSet<String>,
+    disabled_sources: &BTreeSet<EntityId>,
     pointer: &str,
     origin: &SourceOrigin,
     diagnostics: &mut Vec<CompileDiagnostic>,
@@ -1255,9 +1551,41 @@ fn expand_group_spec(
     let mut seen: BTreeSet<String> = BTreeSet::new();
 
     for explicit in &spec.explicit_members {
+        if !all_known_tags.contains(explicit) {
+            if is_disabled_source_tag(explicit, disabled_sources) {
+                diagnostics.push(CompileDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "group `{}` explicit member `{explicit}` belongs to a disabled source; skipping",
+                        spec.tag
+                    ),
+                    pointer: Some(format!("{pointer}/outbounds")),
+                    origin: Some(origin.clone()),
+                });
+                continue;
+            }
+            return Err(CompileError::UnknownOutboundTag {
+                tag: explicit.clone(),
+                context: format!("group `{}` explicit_members", spec.tag),
+            });
+        }
         if seen.insert(explicit.clone()) {
             members.push(explicit.clone());
         }
+    }
+
+    if let Some(fb) = spec
+        .empty_fallback
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !all_known_tags.contains(fb)
+        && !is_disabled_source_tag(fb, disabled_sources)
+    {
+        return Err(CompileError::UnknownOutboundTag {
+            tag: fb.to_owned(),
+            context: format!("group `{}` empty_fallback", spec.tag),
+        });
     }
 
     for filter in &spec.filters {
@@ -1314,7 +1642,7 @@ fn expand_group_spec(
             .empty_fallback
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && all_known_tags.contains(*s))
         {
             members.push(fb.to_owned());
             diagnostics.push(CompileDiagnostic {
@@ -1503,9 +1831,12 @@ fn expand_target_tags(
     expanded
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_detour_bindings(
     bindings: &[DetourBinding],
     module_id: &EntityId,
+    all_known_tags: &BTreeSet<String>,
+    disabled_sources: &BTreeSet<EntityId>,
     outbounds: &mut [Value],
     outbound_meta: &[Option<NodeMeta>],
     endpoints: &mut [Value],
@@ -1530,6 +1861,26 @@ fn apply_detour_bindings(
             && include_re.is_none()
         {
             continue;
+        }
+
+        // If the binding targets only disabled sources (with no tag or regex selectors), skip it gracefully.
+        if !binding.target_sources.is_empty()
+            && binding.target_tags.is_empty()
+            && include_re.is_none()
+            && binding
+                .target_sources
+                .iter()
+                .all(|s| disabled_sources.contains(s))
+        {
+            continue;
+        }
+
+        let detour_tag = binding.detour.trim();
+        if detour_tag.is_empty() || !all_known_tags.contains(detour_tag) {
+            return Err(CompileError::UnknownOutboundTag {
+                tag: binding.detour.clone(),
+                context: format!("detour binding `{}` in groups module `{module_id}`", binding.id),
+            });
         }
 
         let expanded_target_tags = if binding.target_tags.is_empty() {
@@ -1633,6 +1984,13 @@ fn apply_routing_accumulate(
     source_map: &mut SourceMap,
 ) {
     let origin = module_origin(module, "routing");
+    if !routing.options.is_empty()
+        || !routing.rules.is_empty()
+        || !routing.rule_set.is_empty()
+        || routing.final_outbound.is_some()
+    {
+        source_map.record("/route", origin.clone());
+    }
     for (k, v) in &routing.options {
         options.insert(k.clone(), v.clone());
         source_map.record(
@@ -1684,6 +2042,13 @@ fn apply_dns_accumulate(
     source_map: &mut SourceMap,
 ) {
     let origin = module_origin(module, "dns");
+    if !dns.options.is_empty()
+        || !dns.servers.is_empty()
+        || !dns.rules.is_empty()
+        || dns.final_server.is_some()
+    {
+        source_map.record("/dns", origin.clone());
+    }
     for (k, v) in &dns.options {
         options.insert(k.clone(), v.clone());
         source_map.record(
@@ -1771,6 +2136,9 @@ fn apply_infra_accumulate(
         let idx = services.len();
         services.push(item.clone());
         source_map.record(format!("/services/{idx}"), origin.clone());
+    }
+    if infra.cache_file.is_some() || !infra.experimental_extra.is_empty() {
+        source_map.record("/experimental", origin.clone());
     }
     if let Some(cf) = &infra.cache_file {
         experimental.insert("cache_file".to_owned(), cf.clone());
@@ -2224,6 +2592,133 @@ fn dfs_cycle<'a>(
     }
 
     Ok(())
+}
+
+fn populate_source_map_tags(doc: &Value, source_map: &mut SourceMap) {
+    source_map.tag_pointers.clear();
+    let Some(root) = doc.as_object() else {
+        return;
+    };
+
+    let top_arrays = [
+        ("outbounds", "/outbounds"),
+        ("endpoints", "/endpoints"),
+        ("inbounds", "/inbounds"),
+        ("services", "/services"),
+        ("certificate_providers", "/certificate_providers"),
+        ("http_clients", "/http_clients"),
+        ("network_namespaces", "/network_namespaces"),
+    ];
+
+    for (key, base_ptr) in top_arrays {
+        if let Some(arr) = root.get(key).and_then(Value::as_array) {
+            for (idx, item) in arr.iter().enumerate() {
+                if let Some(tag) = item
+                    .as_object()
+                    .and_then(|o| o.get("tag"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    source_map
+                        .tag_pointers
+                        .entry(tag.to_owned())
+                        .or_insert_with(|| format!("{base_ptr}/{idx}"));
+                }
+            }
+        }
+    }
+
+    if let Some(rule_set) = root
+        .get("route")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("rule_set"))
+        .and_then(Value::as_array)
+    {
+        for (idx, item) in rule_set.iter().enumerate() {
+            if let Some(tag) = item
+                .as_object()
+                .and_then(|o| o.get("tag"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                source_map
+                    .tag_pointers
+                    .entry(tag.to_owned())
+                    .or_insert_with(|| format!("/route/rule_set/{idx}"));
+            }
+        }
+    }
+
+    if let Some(servers) = root
+        .get("dns")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("servers"))
+        .and_then(Value::as_array)
+    {
+        for (idx, item) in servers.iter().enumerate() {
+            if let Some(tag) = item
+                .as_object()
+                .and_then(|o| o.get("tag"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                source_map
+                    .tag_pointers
+                    .entry(tag.to_owned())
+                    .or_insert_with(|| format!("/dns/servers/{idx}"));
+            }
+        }
+    }
+}
+
+fn reject_host_execution_fields(doc: &Value) -> Result<(), CompileError> {
+    if let Some(outbounds) = doc.get("outbounds").and_then(Value::as_array) {
+        for (idx, ob) in outbounds.iter().enumerate() {
+            if ob
+                .as_object()
+                .and_then(|o| o.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("tor"))
+            {
+                return Err(CompileError::UnsafeHostExecution {
+                    pointer: format!("/outbounds/{idx}/type"),
+                    reason: "outbound type `tor` is disallowed because it can spawn local binaries"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    reject_host_execution_recursive(doc, "")
+}
+
+fn reject_host_execution_recursive(value: &Value, pointer: &str) -> Result<(), CompileError> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let child_ptr = format!("{pointer}/{}", escape_json_pointer_token(k));
+                if !v.is_null()
+                    && matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "executable_path" | "extra_args" | "wrapper_path"
+                    )
+                {
+                    return Err(CompileError::UnsafeHostExecution {
+                        pointer: child_ptr,
+                        reason: format!("host command execution field `{k}` is disallowed"),
+                    });
+                }
+                reject_host_execution_recursive(v, &child_ptr)?;
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                reject_host_execution_recursive(item, &format!("{pointer}/{idx}"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn detect_has_tun(doc: &Value) -> bool {
@@ -2962,6 +3457,7 @@ mod tests {
                 managed_api_listen: "127.0.0.1".into(),
                 managed_api_port: 0,
                 managed_api_secret: "secret-123".into(),
+                ..Default::default()
             },
         })
         .unwrap();
@@ -3250,6 +3746,7 @@ mod tests {
                 managed_api_listen: "127.0.0.1".into(),
                 managed_api_port: 19090,
                 managed_api_secret: "new-secret".into(),
+                ..Default::default()
             },
         })
         .unwrap();
@@ -4105,6 +4602,640 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
             compiled.canonical_json
+        );
+    }
+
+    #[test]
+    fn s3_compile_profile_rejects_tor_and_host_execution_fields_in_passthrough_and_composed() {
+        for bad_cfg in [
+            json!({
+                "outbounds": [{ "type": "tor", "tag": "tor-out" }]
+            }),
+            json!({
+                "outbounds": [{
+                    "type": "socks",
+                    "tag": "s1",
+                    "executable_path": "/bin/sh",
+                    "extra_args": ["-c", "id"]
+                }]
+            }),
+            json!({
+                "endpoints": [{
+                    "type": "openconnect",
+                    "tag": "oc1",
+                    "server": "vpn.example.com",
+                    "csd": { "wrapper_path": "/tmp/evil.sh" }
+                }]
+            }),
+            json!({
+                "endpoints": [{
+                    "type": "openconnect",
+                    "tag": "oc2",
+                    "server": "vpn.example.com",
+                    "hip": { "wrapper_path": "/tmp/evil-hip.sh" }
+                }]
+            }),
+            json!({
+                "endpoints": [{
+                    "type": "openconnect",
+                    "tag": "oc3",
+                    "server": "vpn.example.com",
+                    "tncc": { "wrapper_path": "/tmp/evil-tncc.sh" }
+                }]
+            }),
+        ] {
+            let pt = Profile {
+                id: id("p-unsafe-pt"),
+                name: "Unsafe".into(),
+                notes: None,
+                mode: ProfileMode::Passthrough {
+                    config: bad_cfg,
+                    overlay_modules: vec![],
+                },
+            };
+            let err = compile_profile(&CompileInput {
+                profile: &pt,
+                modules: &BTreeMap::new(),
+                snapshots: &BTreeMap::new(),
+                options: CompileOptions::default(),
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, CompileError::UnsafeHostExecution { .. }),
+                "expected UnsafeHostExecution, got {err:?}"
+            );
+        }
+
+        // Also rejected when smuggled via Composed inline_patch
+        let composed = Profile {
+            id: id("p-unsafe-comp"),
+            name: "Unsafe Composed".into(),
+            notes: None,
+            mode: ProfileMode::Composed {
+                sources: vec![],
+                modules: vec![],
+                inline_patch: Some(PatchModule {
+                    merge: Some(json!({
+                        "endpoints": [{
+                            "type": "openconnect",
+                            "tag": "oc",
+                            "csd": { "wrapper_path": "/bin/sh" }
+                        }]
+                    })),
+                    array_ops: vec![],
+                }),
+            },
+        };
+        let err = compile_profile(&CompileInput {
+            profile: &composed,
+            modules: &BTreeMap::new(),
+            snapshots: &BTreeMap::new(),
+            options: CompileOptions::default(),
+        })
+        .unwrap_err();
+        assert!(matches!(err, CompileError::UnsafeHostExecution { .. }));
+    }
+
+    #[test]
+    fn c1_compile_composed_skips_disabled_sources_and_ignores_disabled_group_and_detour_refs() {
+        let mut snapshots = BTreeMap::new();
+        snapshots.insert(
+            id("active_src"),
+            SourceSnapshot {
+                source_id: id("active_src"),
+                fetched_at_unix_ms: 1,
+                outbounds: vec![socks_node("HK-01", 1081)],
+                endpoints: vec![],
+                etag: None,
+                content_hash: String::new(),
+            },
+        );
+        // Notice `disabled_src` has NO entry in `snapshots`!
+
+        let mut modules = BTreeMap::new();
+        let g_ref = insert_module(
+            &mut modules,
+            Module {
+                id: id("g-disabled"),
+                name: "Groups With Disabled Source".into(),
+                notes: None,
+                payload: ModulePayload::Groups(GroupsModule {
+                    extra_outbounds: vec![json!({ "type": "direct", "tag": "direct" })],
+                    extra_endpoints: vec![],
+                    groups: vec![GroupSpec {
+                        tag: "proxy".into(),
+                        kind: GroupKind::Selector,
+                        explicit_members: vec!["disabled_src/Old-Node".into(), "direct".into()],
+                        filters: vec![NodeFilter {
+                            sources: vec![id("active_src"), id("disabled_src")],
+                            ..Default::default()
+                        }],
+                        default: None,
+                        interrupt_exist_connections: None,
+                        url: None,
+                        interval: None,
+                        tolerance: None,
+                        idle_timeout: None,
+                        empty_fallback: Some("direct".into()),
+                    }],
+                    detour_bindings: vec![DetourBinding {
+                        id: "bind-disabled".into(),
+                        target_sources: vec![id("disabled_src")],
+                        target_tags: vec![],
+                        include_regex: None,
+                        detour: "disabled_src/Relay".into(),
+                    }],
+                }),
+            },
+        );
+
+        let profile = Profile {
+            id: id("p-disabled"),
+            name: "Disabled Source Test".into(),
+            notes: None,
+            mode: ProfileMode::Composed {
+                sources: vec![id("active_src"), id("disabled_src")],
+                modules: vec![g_ref],
+                inline_patch: None,
+            },
+        };
+
+        let compiled = compile_profile(&CompileInput {
+            profile: &profile,
+            modules: &modules,
+            snapshots: &snapshots,
+            options: CompileOptions {
+                disabled_sources: BTreeSet::from([id("disabled_src")]),
+                ..Default::default()
+            },
+        })
+        .expect("disabled source must not trigger MissingSnapshot");
+
+        let proxy = compiled.json["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "proxy")
+            .unwrap();
+        assert_eq!(proxy["outbounds"], json!(["direct", "active_src/HK-01"]));
+        validate_with_real_sing_box(&compiled);
+    }
+
+    #[test]
+    fn c4_compile_composed_rewrites_intra_source_detour_tags_and_passes_real_sing_box() {
+        let mut snapshots = BTreeMap::new();
+        // Note: `landing` appears BEFORE `relay` in `sub1` outbounds to verify two-pass lookup!
+        snapshots.insert(
+            id("sub1"),
+            SourceSnapshot {
+                source_id: id("sub1"),
+                fetched_at_unix_ms: 1,
+                outbounds: vec![
+                    json!({
+                        "type": "socks",
+                        "tag": "landing",
+                        "server": "198.51.100.10",
+                        "server_port": 1080,
+                        "detour": "relay"
+                    }),
+                    socks_node("relay", 1081),
+                ],
+                endpoints: vec![json!({
+                    "type": "wireguard",
+                    "tag": "wg-chained",
+                    "address": ["10.77.0.2/32"],
+                    "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "detour": "landing",
+                    "peers": [{
+                        "address": "198.51.100.11",
+                        "port": 51820,
+                        "public_key": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                        "allowed_ips": ["0.0.0.0/0"]
+                    }]
+                })],
+                etag: None,
+                content_hash: String::new(),
+            },
+        );
+        snapshots.insert(
+            id("sub2"),
+            SourceSnapshot {
+                source_id: id("sub2"),
+                fetched_at_unix_ms: 1,
+                outbounds: vec![
+                    socks_node("relay", 2081),
+                    json!({
+                        "type": "socks",
+                        "tag": "landing",
+                        "server": "198.51.100.20",
+                        "server_port": 2080,
+                        "detour": "relay"
+                    }),
+                ],
+                endpoints: vec![],
+                etag: None,
+                content_hash: String::new(),
+            },
+        );
+
+        let profile = Profile {
+            id: id("p-intra-detour"),
+            name: "Intra-Source Detour".into(),
+            notes: None,
+            mode: ProfileMode::Composed {
+                sources: vec![id("sub1"), id("sub2")],
+                modules: vec![],
+                inline_patch: None,
+            },
+        };
+
+        let compiled = compile_profile(&CompileInput {
+            profile: &profile,
+            modules: &BTreeMap::new(),
+            snapshots: &snapshots,
+            options: CompileOptions::default(),
+        })
+        .unwrap();
+
+        let outbounds = compiled.json["outbounds"].as_array().unwrap();
+        let find_ob = |tag: &str| outbounds.iter().find(|o| o["tag"] == tag).unwrap();
+        assert_eq!(find_ob("sub1/landing")["detour"], "sub1/relay");
+        assert!(find_ob("sub1/relay").get("detour").is_none());
+        assert_eq!(find_ob("sub2/landing")["detour"], "sub2/relay");
+
+        let ep = &compiled.json["endpoints"].as_array().unwrap()[0];
+        assert_eq!(ep["tag"], "sub1/wg-chained");
+        assert_eq!(ep["detour"], "sub1/landing");
+
+        validate_with_real_sing_box(&compiled);
+    }
+
+    #[test]
+    fn c5_passthrough_groups_overlay_replaces_same_tags_excludes_direct_and_validates_known_tags() {
+        let mut modules = BTreeMap::new();
+        let g_ref = insert_module(
+            &mut modules,
+            Module {
+                id: id("g-overlay"),
+                name: "Overlay Groups".into(),
+                notes: None,
+                payload: ModulePayload::Groups(GroupsModule {
+                    extra_outbounds: vec![json!({ "type": "direct", "tag": "direct" })],
+                    extra_endpoints: vec![],
+                    groups: vec![
+                        GroupSpec {
+                            tag: "auto".into(),
+                            kind: GroupKind::UrlTest,
+                            explicit_members: vec![],
+                            filters: vec![NodeFilter::default()],
+                            default: None,
+                            interrupt_exist_connections: None,
+                            url: Some("https://www.gstatic.com/generate_204".into()),
+                            interval: Some("3m".into()),
+                            tolerance: Some(50),
+                            idle_timeout: None,
+                            empty_fallback: Some("direct".into()),
+                        },
+                        GroupSpec {
+                            tag: "proxy".into(),
+                            kind: GroupKind::Selector,
+                            explicit_members: vec!["auto".into(), "direct".into()],
+                            filters: vec![NodeFilter::default()],
+                            default: Some("auto".into()),
+                            interrupt_exist_connections: None,
+                            url: None,
+                            interval: None,
+                            tolerance: None,
+                            idle_timeout: None,
+                            empty_fallback: Some("direct".into()),
+                        },
+                    ],
+                    detour_bindings: vec![],
+                }),
+            },
+        );
+
+        let profile = Profile {
+            id: id("p-pt-groups"),
+            name: "Passthrough + Groups".into(),
+            notes: None,
+            mode: ProfileMode::Passthrough {
+                config: json!({
+                    "outbounds": [
+                        socks_node("hk-1", 1081),
+                        socks_node("jp-1", 1082),
+                        { "type": "selector", "tag": "proxy", "outbounds": ["hk-1", "direct"] },
+                        { "type": "direct", "tag": "direct" }
+                    ],
+                    "route": { "final": "proxy" }
+                }),
+                overlay_modules: vec![g_ref],
+            },
+        };
+
+        let compiled = compile_profile(&CompileInput {
+            profile: &profile,
+            modules: &modules,
+            snapshots: &BTreeMap::new(),
+            options: CompileOptions::default(),
+        })
+        .unwrap();
+
+        let outbounds = compiled.json["outbounds"].as_array().unwrap();
+        let tags: Vec<&str> = outbounds
+            .iter()
+            .map(|o| o["tag"].as_str().unwrap())
+            .collect();
+        // Zero duplicate `direct` or `proxy` tags!
+        assert_eq!(tags, vec!["hk-1", "jp-1", "proxy", "direct", "auto"]);
+
+        // `direct` must NOT leak into UrlTest `auto`!
+        let auto_grp = outbounds.iter().find(|o| o["tag"] == "auto").unwrap();
+        assert_eq!(auto_grp["outbounds"], json!(["hk-1", "jp-1"]));
+
+        // `proxy` explicitly included `auto` and `direct`, plus filtered proxy nodes `hk-1`, `jp-1`
+        let proxy_grp = outbounds.iter().find(|o| o["tag"] == "proxy").unwrap();
+        assert_eq!(
+            proxy_grp["outbounds"],
+            json!(["auto", "direct", "hk-1", "jp-1"])
+        );
+
+        validate_with_real_sing_box(&compiled);
+
+        // Unknown tags in explicit_members, empty_fallback, and DetourBinding.detour must fail
+        for bad_gm in [
+            GroupsModule {
+                groups: vec![GroupSpec {
+                    tag: "g".into(),
+                    kind: GroupKind::Selector,
+                    explicit_members: vec!["missing-member".into()],
+                    filters: vec![],
+                    default: None,
+                    interrupt_exist_connections: None,
+                    url: None,
+                    interval: None,
+                    tolerance: None,
+                    idle_timeout: None,
+                    empty_fallback: None,
+                }],
+                ..Default::default()
+            },
+            GroupsModule {
+                groups: vec![GroupSpec {
+                    tag: "g".into(),
+                    kind: GroupKind::Selector,
+                    explicit_members: vec![],
+                    filters: vec![],
+                    default: None,
+                    interrupt_exist_connections: None,
+                    url: None,
+                    interval: None,
+                    tolerance: None,
+                    idle_timeout: None,
+                    empty_fallback: Some("missing-fallback".into()),
+                }],
+                ..Default::default()
+            },
+            GroupsModule {
+                extra_outbounds: vec![socks_node("n1", 1080)],
+                detour_bindings: vec![DetourBinding {
+                    id: "b1".into(),
+                    target_sources: vec![],
+                    target_tags: vec!["n1".into()],
+                    include_regex: None,
+                    detour: "missing-detour".into(),
+                }],
+                ..Default::default()
+            },
+        ] {
+            let mut m_map = BTreeMap::new();
+            let bad_ref = insert_module(
+                &mut m_map,
+                Module {
+                    id: id("g-bad-tag"),
+                    name: "Bad Tag".into(),
+                    notes: None,
+                    payload: ModulePayload::Groups(bad_gm),
+                },
+            );
+            let bad_prof = Profile {
+                id: id("p-bad-tag"),
+                name: "Bad Tag".into(),
+                notes: None,
+                mode: ProfileMode::Composed {
+                    sources: vec![],
+                    modules: vec![bad_ref],
+                    inline_patch: None,
+                },
+            };
+            let err = compile_profile(&CompileInput {
+                profile: &bad_prof,
+                modules: &m_map,
+                snapshots: &BTreeMap::new(),
+                options: CompileOptions::default(),
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, CompileError::UnknownOutboundTag { .. }),
+                "expected UnknownOutboundTag, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn c7_attribute_error_handles_singular_segments_compiled_tags_and_root_sections() {
+        let mut snapshots = BTreeMap::new();
+        snapshots.insert(
+            id("sub1"),
+            SourceSnapshot {
+                source_id: id("sub1"),
+                fetched_at_unix_ms: 1,
+                outbounds: vec![socks_node("landing", 1080)],
+                endpoints: vec![json!({
+                    "type": "wireguard",
+                    "tag": "wg-1",
+                    "address": ["10.0.0.2/32"],
+                    "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                })],
+                etag: None,
+                content_hash: String::new(),
+            },
+        );
+
+        let mut modules = BTreeMap::new();
+        let infra_ref = insert_module(
+            &mut modules,
+            Module {
+                id: id("mod-infra"),
+                name: "Infra".into(),
+                notes: None,
+                payload: ModulePayload::Infra(InfraModule {
+                    cache_file: Some(json!({ "enabled": true })),
+                    ..Default::default()
+                }),
+            },
+        );
+        let dns_ref = insert_module(
+            &mut modules,
+            Module {
+                id: id("mod-dns"),
+                name: "DNS".into(),
+                notes: None,
+                payload: ModulePayload::Dns(DnsModule {
+                    servers: vec![json!({ "type": "local", "tag": "dns-local" })],
+                    rules: vec![json!({ "domain": ["example.com"], "server": "dns-local" })],
+                    final_server: Some("dns-local".into()),
+                    options: Map::new(),
+                }),
+            },
+        );
+        let in_ref = insert_module(
+            &mut modules,
+            Module {
+                id: id("mod-in"),
+                name: "Ingress".into(),
+                notes: None,
+                payload: ModulePayload::Ingress(IngressModule {
+                    inbounds: vec![json!({
+                        "type": "mixed",
+                        "tag": "mixed-in",
+                        "listen": "127.0.0.1",
+                        "listen_port": 7890
+                    })],
+                    system_proxy: None,
+                }),
+            },
+        );
+        let route_ref = insert_module(
+            &mut modules,
+            Module {
+                id: id("mod-route"),
+                name: "Routing".into(),
+                notes: None,
+                payload: ModulePayload::Routing(RoutingModule {
+                    rules: vec![json!({ "action": "sniff" })],
+                    rule_set: vec![json!({
+                        "tag": "geosite-cn",
+                        "type": "remote",
+                        "format": "binary",
+                        "url": "https://example.com/cn.srs"
+                    })],
+                    final_outbound: Some("sub1/landing".into()),
+                    options: Map::new(),
+                }),
+            },
+        );
+
+        let profile = Profile {
+            id: id("p-attr"),
+            name: "Attribution".into(),
+            notes: None,
+            mode: ProfileMode::Composed {
+                sources: vec![id("sub1")],
+                modules: vec![infra_ref, dns_ref, in_ref, route_ref],
+                inline_patch: None,
+            },
+        };
+
+        let compiled = compile_profile(&CompileInput {
+            profile: &profile,
+            modules: &modules,
+            snapshots: &snapshots,
+            options: CompileOptions::default(),
+        })
+        .unwrap();
+        let sm = &compiled.source_map;
+
+        // Root pointers recorded in compile_composed
+        assert_eq!(sm.lookup("/route").unwrap().id, "mod-route");
+        assert_eq!(sm.lookup("/dns").unwrap().id, "mod-dns");
+        assert_eq!(sm.lookup("/experimental").unwrap().id, "mod-infra");
+
+        // Singular segment names in real sing-box >= 1.14 errors
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] create service: initialize outbound[0]: bad").unwrap().id,
+            "sub1"
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] create service: initialize inbound[0]: bind").unwrap().id,
+            "mod-in"
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] create service: initialize endpoint[0]: key").unwrap().id,
+            "sub1"
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] initialize rule-set[0]: bad url").unwrap().id,
+            "mod-route"
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] initialize rule_set[0]: bad url").unwrap().id,
+            "mod-route"
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] initialize service[0]: bind failed").unwrap().kind,
+            OriginKind::ManagedApi
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] router: initialize rule[0]: invalid").unwrap().id,
+            "mod-route"
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] dns: initialize rule[0]: invalid").unwrap().id,
+            "mod-dns"
+        );
+
+        // Tag-based reverse lookup (`[<compiled_tag>]`)
+        assert_eq!(
+            attribute_error(
+                sm,
+                "FATAL[0000] dependency[relay] not found for outbound[sub1/landing]"
+            )
+            .unwrap()
+            .id,
+            "sub1"
+        );
+        assert_eq!(
+            attribute_error(sm, "ERROR[0012] outbound/socks[sub1/landing]: dial failed")
+                .unwrap()
+                .id,
+            "sub1"
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] inbound/mixed[mixed-in]: address in use")
+                .unwrap()
+                .id,
+            "mod-in"
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] endpoint/wireguard[sub1/wg-1]: bad peer")
+                .unwrap()
+                .id,
+            "sub1"
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] rule-set[geosite-cn]: download failed")
+                .unwrap()
+                .id,
+            "mod-route"
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] dns: final server not found")
+                .unwrap()
+                .id,
+            "mod-dns"
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] route: final outbound not found")
+                .unwrap()
+                .id,
+            "mod-route"
+        );
+        assert_eq!(
+            attribute_error(sm, "FATAL[0000] experimental: cache_file error")
+                .unwrap()
+                .id,
+            "mod-infra"
         );
     }
 }

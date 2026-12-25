@@ -59,6 +59,28 @@ impl From<BinaryError> for tonic::Status {
     }
 }
 
+fn probe_sing_box_binary_retry(
+    path: &Path,
+) -> Result<ParsedSingBoxVersion, sbx_schema::SchemaError> {
+    let mut attempts = 0u32;
+    loop {
+        match probe_sing_box_binary(path) {
+            Ok(parsed) => return Ok(parsed),
+            Err(err) => {
+                let msg = err.to_string();
+                if attempts < 30
+                    && (msg.contains("Text file busy") || msg.contains("os error 26"))
+                {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct BinaryManager {
     state_dir: PathBuf,
@@ -77,8 +99,21 @@ impl BinaryManager {
         extra_allowlisted_bins: Vec<PathBuf>,
         initial_binary: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(&state_dir)?;
-        std::fs::create_dir_all(&managed_bins_dir)?;
+        #[cfg(target_os = "windows")]
+        if privileged {
+            crate::platform::windows::ensure_privileged_dir(&state_dir)
+                .map_err(anyhow::Error::msg)?;
+            crate::platform::windows::ensure_privileged_dir(&managed_bins_dir)
+                .map_err(anyhow::Error::msg)?;
+        } else {
+            std::fs::create_dir_all(&state_dir)?;
+            std::fs::create_dir_all(&managed_bins_dir)?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::fs::create_dir_all(&state_dir)?;
+            std::fs::create_dir_all(&managed_bins_dir)?;
+        }
 
         let manager = Self {
             state_dir,
@@ -90,7 +125,14 @@ impl BinaryManager {
         };
 
         if let Some(explicit) = initial_binary {
-            manager.select_binary(&explicit)?;
+            if let Err(err) = manager.select_binary(&explicit) {
+                tracing::warn!(
+                    path = %explicit.display(),
+                    error = %err,
+                    "initial sing-box binary could not be selected; falling back to default binary discovery"
+                );
+                manager.initialize_default_active();
+            }
         } else {
             manager.initialize_default_active();
         }
@@ -195,6 +237,9 @@ impl BinaryManager {
 
         #[cfg(windows)]
         {
+            if !crate::platform::windows::windows_is_admin_owned_and_safe(path, &canonical) {
+                return false;
+            }
             if let Ok(canon_managed) = std::fs::canonicalize(&self.managed_bins_dir)
                 && canonical.starts_with(&canon_managed)
             {
@@ -331,7 +376,7 @@ impl BinaryManager {
                 tracing::debug!(path = %canon.display(), "skipping unallowlisted candidate binary without probing");
                 continue;
             }
-            match probe_sing_box_binary(&canon) {
+            match probe_sing_box_binary_retry(&canon) {
                 Ok(parsed) => results.push(self.build_binary_info(&canon, parsed)),
                 Err(err) => {
                     tracing::debug!(path = %canon.display(), error = %err, "skipping candidate binary that failed probe");
@@ -360,7 +405,7 @@ impl BinaryManager {
         }
 
         let parsed =
-            probe_sing_box_binary(&canonical).map_err(|e| BinaryError::InvalidBinary {
+            probe_sing_box_binary_retry(&canonical).map_err(|e| BinaryError::InvalidBinary {
                 path: canonical.clone(),
                 reason: e.to_string(),
             })?;
@@ -573,9 +618,18 @@ impl BinaryManager {
         let total_bytes = download_resp.content_length().unwrap_or(asset.size);
         send_progress("downloading", 0, total_bytes).await?;
 
+        #[cfg(target_os = "windows")]
+        if self.privileged {
+            crate::platform::windows::ensure_privileged_dir(&self.state_dir)?;
+        } else {
+            std::fs::create_dir_all(&self.state_dir)
+                .map_err(|e| format!("failed to create state_dir: {e}"))?;
+        }
+        #[cfg(not(target_os = "windows"))]
         std::fs::create_dir_all(&self.state_dir)
             .map_err(|e| format!("failed to create state_dir: {e}"))?;
-        let staging_dir = create_private_staging_dir(&self.state_dir)?;
+
+        let staging_dir = create_private_staging_dir(&self.state_dir, self.privileged)?;
         let archive_path = staging_dir.path().join("archive.tmp");
         let mut archive_file = std::fs::File::create(&archive_path)
             .map_err(|e| format!("failed to create temp archive file: {e}"))?;
@@ -686,7 +740,7 @@ impl BinaryManager {
         check_install_cancelled(tx, shutdown_rx)?;
         send_progress("probing", downloaded, total_bytes).await?;
         let probe_path = staged_binary.clone();
-        let parsed = tokio::task::spawn_blocking(move || probe_sing_box_binary(&probe_path))
+        let parsed = tokio::task::spawn_blocking(move || probe_sing_box_binary_retry(&probe_path))
             .await
             .map_err(|e| format!("probe task failed: {e}"))?
             .map_err(|e| format!("probing extracted binary failed: {e}"))?;
@@ -699,8 +753,9 @@ impl BinaryManager {
         }
 
         check_install_cancelled(tx, shutdown_rx)?;
+        let privileged = self.privileged;
         let final_path = tokio::task::spawn_blocking(move || {
-            persist_staged_binary_atomic(&staged_binary, &target_dir)
+            persist_staged_binary_atomic(&staged_binary, &target_dir, privileged)
         })
         .await
         .map_err(|e| format!("persist task failed: {e}"))??;
@@ -920,21 +975,38 @@ fn build_verified_http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("failed to build HTTP client: {e}"))
 }
 
-fn create_private_staging_dir(state_dir: &Path) -> Result<tempfile::TempDir, String> {
+fn create_private_staging_dir(state_dir: &Path, privileged: bool) -> Result<tempfile::TempDir, String> {
     let dir = tempfile::Builder::new()
         .prefix(".sbx-install-")
         .tempdir_in(state_dir)
         .map_err(|e| format!("failed to create staging temp dir: {e}"))?;
     #[cfg(unix)]
     {
+        let _ = privileged;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("failed to restrict staging temp dir permissions: {e}"))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if privileged {
+            crate::platform::windows::ensure_privileged_dir(dir.path())?;
+        } else {
+            crate::platform::windows::reject_reparse_points_along_path(dir.path())?;
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = privileged;
     }
     Ok(dir)
 }
 
 fn is_regular_executable(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    if crate::platform::windows::reject_reparse_points_along_path(path).is_err() {
+        return false;
+    }
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -1124,9 +1196,25 @@ fn extract_sing_box_to_staging(
     Ok(staged_path)
 }
 
-fn persist_staged_binary_atomic(staged_binary: &Path, target_dir: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(target_dir)
-        .map_err(|e| format!("failed to create version dir `{}`: {e}", target_dir.display()))?;
+fn persist_staged_binary_atomic(
+    staged_binary: &Path,
+    target_dir: &Path,
+    privileged: bool,
+) -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    if privileged {
+        crate::platform::windows::ensure_privileged_dir(target_dir)?;
+    } else {
+        std::fs::create_dir_all(target_dir)
+            .map_err(|e| format!("failed to create version dir `{}`: {e}", target_dir.display()))?;
+        crate::platform::windows::reject_reparse_points_along_path(target_dir)?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = privileged;
+        std::fs::create_dir_all(target_dir)
+            .map_err(|e| format!("failed to create version dir `{}`: {e}", target_dir.display()))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1135,6 +1223,10 @@ fn persist_staged_binary_atomic(staged_binary: &Path, target_dir: &Path) -> Resu
 
     let final_path = target_dir.join(SING_BOX_EXE_NAME);
     if std::fs::rename(staged_binary, &final_path).is_ok() {
+        #[cfg(target_os = "windows")]
+        if privileged {
+            crate::platform::windows::ensure_privileged_file(&final_path)?;
+        }
         return Ok(final_path);
     }
 
@@ -1157,6 +1249,10 @@ fn persist_staged_binary_atomic(staged_binary: &Path, target_dir: &Path) -> Resu
     }
     tmp.persist(&final_path)
         .map_err(|e| format!("failed to persist binary atomically: {}", e.error))?;
+    #[cfg(target_os = "windows")]
+    if privileged {
+        crate::platform::windows::ensure_privileged_file(&final_path)?;
+    }
     Ok(final_path)
 }
 
@@ -1425,5 +1521,68 @@ mod tests {
                 .iter()
                 .any(|b| Path::new(&b.path) == fake_bin.as_path())
         );
+    }
+
+    #[test]
+    fn initial_binary_missing_unallowlisted_or_old_falls_back_without_aborting_startup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state");
+        let bins_dir = dir.path().join("bins");
+        std::fs::create_dir_all(bins_dir.join("1.15.0")).expect("mkdir managed ver");
+
+        let valid_managed = bins_dir.join("1.15.0").join("sing-box");
+        make_fake_sing_box(&valid_managed, "sing-box version 1.15.0\nTags: with_gvisor");
+
+        let old_bin = dir.path().join("sing-box-1.13");
+        make_fake_sing_box(&old_bin, "sing-box version 1.13.8\nTags: with_gvisor");
+
+        // 1. Unsupported (< 1.14.0) initial_binary must NOT fail BinaryManager::new;
+        //    must fall back to managed 1.15.0 binary!
+        let mgr_from_old = BinaryManager::new(
+            state_dir.clone(),
+            bins_dir.clone(),
+            false,
+            Vec::new(),
+            Some(old_bin.clone()),
+        )
+        .expect("BinaryManager::new must not abort on < 1.14 initial_binary");
+        let active = mgr_from_old
+            .active_binary()
+            .expect("should fall back to valid managed binary");
+        assert_eq!(active.version, "1.15.0");
+        assert_ne!(Path::new(&active.path), old_bin.as_path());
+
+        // 2. Missing initial_binary path must also succeed and fall back cleanly.
+        let missing_bin = dir.path().join("nonexistent-sing-box");
+        let mgr_from_missing = BinaryManager::new(
+            state_dir.clone(),
+            bins_dir.clone(),
+            false,
+            Vec::new(),
+            Some(missing_bin),
+        )
+        .expect("BinaryManager::new must not abort on missing initial_binary");
+        assert_eq!(
+            mgr_from_missing.active_binary().map(|b| b.version),
+            Some("1.15.0".to_owned())
+        );
+
+        // 3. Unallowlisted initial_binary in privileged mode must not abort startup either.
+        if crate::peer_auth::current_euid() != 0 {
+            let unpriv_bin = dir.path().join("unpriv-sing-box");
+            make_fake_sing_box(&unpriv_bin, "sing-box version 1.15.1");
+            let mgr_priv = BinaryManager::new(
+                dir.path().join("priv-state"),
+                dir.path().join("priv-bins"),
+                true,
+                Vec::new(),
+                Some(unpriv_bin.clone()),
+            )
+            .expect("privileged BinaryManager::new must not abort on unallowlisted initial_binary");
+            assert_ne!(
+                mgr_priv.active_binary_path().as_deref(),
+                Some(unpriv_bin.as_path())
+            );
+        }
     }
 }

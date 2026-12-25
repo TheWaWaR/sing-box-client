@@ -859,7 +859,26 @@ fn load_compile_inputs_composed_and_passthrough() {
     let (_tmp, store) = temp_store();
     store.ensure_default_workspace().unwrap();
 
-    // Attach two sources to the default profile, only one of which has a cached snapshot.
+    // Attach two registered sources to the default profile, only one of which has a cached snapshot.
+    store
+        .save_source(&Source {
+            id: id("present-src"),
+            name: "Present".to_owned(),
+            kind: SourceKind::Manual,
+            enabled: true,
+            notes: None,
+        })
+        .unwrap();
+    store
+        .save_source(&Source {
+            id: id("missing-src"),
+            name: "Missing Snapshot".to_owned(),
+            kind: SourceKind::Manual,
+            enabled: true,
+            notes: None,
+        })
+        .unwrap();
+
     let mut composed = store.get_profile(&id("default")).unwrap();
     let ProfileMode::Composed { sources, .. } = &mut composed.mode else {
         panic!("expected composed profile");
@@ -950,6 +969,23 @@ fn load_compile_inputs_composed_and_passthrough() {
     store.save_profile(&broken).unwrap();
     assert!(matches!(
         store.load_compile_inputs(&id("broken")),
+        Err(StoreError::NotFound(_))
+    ));
+
+    // Deleted / non-existent referenced source returns StoreError::NotFound (never swallowed as MissingSnapshot).
+    let broken_src = Profile {
+        id: id("broken-src"),
+        name: "Broken Source".to_owned(),
+        notes: None,
+        mode: ProfileMode::Composed {
+            sources: vec![id("deleted-source")],
+            modules: vec![],
+            inline_patch: None,
+        },
+    };
+    store.save_profile(&broken_src).unwrap();
+    assert!(matches!(
+        store.load_compile_inputs(&id("broken-src")),
         Err(StoreError::NotFound(_))
     ));
 }
@@ -1100,7 +1136,12 @@ fn load_compile_inputs_skips_disabled_sources() {
     let enabled_snap = SourceSnapshot {
         source_id: id("enabled-src"),
         fetched_at_unix_ms: 100,
-        outbounds: vec![json!({"type": "direct", "tag": "enabled-node"})],
+        outbounds: vec![json!({
+            "type": "socks",
+            "tag": "enabled-node",
+            "server": "127.0.0.1",
+            "server_port": 1080
+        })],
         endpoints: vec![],
         etag: None,
         content_hash: "h-enabled".to_owned(),
@@ -1108,7 +1149,12 @@ fn load_compile_inputs_skips_disabled_sources() {
     let disabled_snap = SourceSnapshot {
         source_id: id("disabled-src"),
         fetched_at_unix_ms: 200,
-        outbounds: vec![json!({"type": "direct", "tag": "disabled-node"})],
+        outbounds: vec![json!({
+            "type": "socks",
+            "tag": "disabled-node",
+            "server": "127.0.0.1",
+            "server_port": 1081
+        })],
         endpoints: vec![],
         etag: None,
         content_hash: "h-disabled".to_owned(),
@@ -1124,10 +1170,211 @@ fn load_compile_inputs_skips_disabled_sources() {
     sources.push(id("disabled-src"));
     store.save_profile(&profile).unwrap();
 
-    let (_loaded_profile, _modules, snapshots) = store.load_compile_inputs(&id("default")).unwrap();
+    // `load_disabled_sources` reports `disabled-src` on the saved on-disk profile.
+    let persisted_profile = store.get_profile(&id("default")).unwrap();
+    let disabled_set = store.load_disabled_sources(&persisted_profile).unwrap();
+    assert!(disabled_set.contains(&id("disabled-src")));
+    assert!(!disabled_set.contains(&id("enabled-src")));
+
+    let (loaded_profile, modules, snapshots) = store.load_compile_inputs(&id("default")).unwrap();
     assert!(snapshots.contains_key(&id("enabled-src")));
     assert!(!snapshots.contains_key(&id("disabled-src")));
     assert_eq!(snapshots.get(&id("enabled-src")), Some(&enabled_snap));
+
+    // End-to-end compilation via `load_compile_inputs` + `CompileOptions::default()` succeeds!
+    let compiled = compile_profile(&CompileInput {
+        profile: &loaded_profile,
+        modules: &modules,
+        snapshots: &snapshots,
+        options: CompileOptions::default(),
+    })
+    .expect("compile_profile must succeed when a linked Source is disabled");
+
+    let ob_tags: Vec<&str> = compiled.json["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["tag"].as_str().unwrap())
+        .collect();
+    assert!(ob_tags.contains(&"enabled-src/enabled-node"));
+    assert!(!ob_tags.contains(&"disabled-src/disabled-node"));
+
+    // End-to-end compilation using raw persisted profile + `CompileOptions.disabled_sources` also succeeds identically!
+    let compiled_via_opts = compile_profile(&CompileInput {
+        profile: &persisted_profile,
+        modules: &modules,
+        snapshots: &snapshots,
+        options: CompileOptions {
+            disabled_sources: disabled_set,
+            ..Default::default()
+        },
+    })
+    .expect("compile_profile with disabled_sources must succeed");
+    assert_eq!(compiled_via_opts.canonical_json, compiled.canonical_json);
+}
+
+#[test]
+fn c9_referential_integrity_profile_cleanup_and_jsonc_trailing_commas() {
+    let (_tmp, store) = temp_store();
+    store.ensure_default_workspace().unwrap();
+
+    // 1. JSONC trailing commas before `}` and `]` (including before comments) work across store files & raw modules.
+    let trailing_comma_module = r#"{
+  // Comment with trailing commas everywhere
+  "id": "dns-tc",
+  "name": "Trailing Comma DNS",
+  "kind": "dns",
+  "data": {
+    "servers": [
+      {
+        "type": "local",
+        "tag": "dns-local", // trailing comma before comment
+      },
+    ],
+    "final_server": "dns-local",
+  },
+}
+"#;
+    let saved_mod = store
+        .write_module_raw(ModuleKind::Dns, &id("dns-tc"), trailing_comma_module)
+        .expect("write_module_raw must accept JSONC trailing commas");
+    assert_eq!(saved_mod.name, "Trailing Comma DNS");
+    assert_eq!(
+        store.get_module(ModuleKind::Dns, &id("dns-tc")).unwrap(),
+        saved_mod
+    );
+
+    // Invalid commas (`[,]`, `{,}`, `[1,,]`, `{"a":,}`) must still be rejected!
+    for bad in ["[,]", "{,}", "[1,,]", r#"{"a":,}"#] {
+        let stripped = strip_jsonc_comments(bad);
+        assert!(
+            serde_json::from_str::<Value>(&stripped).is_err(),
+            "invalid JSON `{bad}` must remain invalid after strip_jsonc_comments"
+        );
+    }
+
+    // 2. Referential integrity: `delete_source` and `delete_module` return `StoreError::InUse` when referenced.
+    let src = Source {
+        id: id("linked-src"),
+        name: "Linked".to_owned(),
+        kind: SourceKind::Manual,
+        enabled: true,
+        notes: None,
+    };
+    store.save_source(&src).unwrap();
+    store
+        .save_snapshot(&SourceSnapshot {
+            source_id: id("linked-src"),
+            fetched_at_unix_ms: 1,
+            outbounds: vec![],
+            endpoints: vec![],
+            etag: None,
+            content_hash: "h".to_owned(),
+        })
+        .unwrap();
+
+    let mut default_prof = store.get_profile(&id("default")).unwrap();
+    if let ProfileMode::Composed { sources, .. } = &mut default_prof.mode {
+        sources.push(id("linked-src"));
+    }
+    store.save_profile(&default_prof).unwrap();
+
+    let overlay_prof = Profile {
+        id: id("pt-with-overlay"),
+        name: "Passthrough With Overlay".to_owned(),
+        notes: None,
+        mode: ProfileMode::Passthrough {
+            config: json!({"outbounds": [{"type": "direct", "tag": "direct"}]}),
+            overlay_modules: vec![ModuleRef {
+                kind: ModuleKind::Dns,
+                id: id("dns-tc"),
+            }],
+        },
+    };
+    store.save_profile(&overlay_prof).unwrap();
+
+    assert!(matches!(
+        store.delete_source(&id("linked-src")),
+        Err(StoreError::InUse { ref profiles, .. }) if profiles == &vec!["default".to_owned()]
+    ));
+    // Source and snapshot must still exist!
+    assert!(store.get_source(&id("linked-src")).is_ok());
+    assert!(store.get_snapshot(&id("linked-src")).unwrap().is_some());
+
+    // Referenced by Composed profile (`default`)
+    assert!(matches!(
+        store.delete_module(ModuleKind::Ingress, &id("mixed-default")),
+        Err(StoreError::InUse { ref profiles, .. }) if profiles == &vec!["default".to_owned()]
+    ));
+    // Referenced by Passthrough `overlay_modules` (`pt-with-overlay`)
+    assert!(matches!(
+        store.delete_module(ModuleKind::Dns, &id("dns-tc")),
+        Err(StoreError::InUse { ref profiles, .. }) if profiles == &vec!["pt-with-overlay".to_owned()]
+    ));
+    // Unreferenced module (`ingress/tun-default`) can be deleted cleanly!
+    store
+        .delete_module(ModuleKind::Ingress, &id("tun-default"))
+        .unwrap();
+
+    // 3. `delete_profile` deletes `compiled/<id>.*` artifacts and clears matching `settings.active_profile_id`
+    //    without touching sibling dotted profile artifacts!
+    let sibling_prof = Profile {
+        id: id("default.v2"),
+        name: "Default V2".to_owned(),
+        notes: None,
+        mode: ProfileMode::Passthrough {
+            config: json!({"outbounds": [{"type": "direct", "tag": "direct"}]}),
+            overlay_modules: vec![],
+        },
+    };
+    store.save_profile(&sibling_prof).unwrap();
+
+    let (loaded_def, def_mods, def_snaps) = store.load_compile_inputs(&id("default")).unwrap();
+    let compiled_def = compile_profile(&CompileInput {
+        profile: &loaded_def,
+        modules: &def_mods,
+        snapshots: &def_snaps,
+        options: CompileOptions::default(),
+    })
+    .unwrap();
+    store.save_compiled(&compiled_def).unwrap();
+
+    let compiled_sib = compile_profile(&CompileInput {
+        profile: &sibling_prof,
+        modules: &BTreeMap::new(),
+        snapshots: &BTreeMap::new(),
+        options: CompileOptions::default(),
+    })
+    .unwrap();
+    store.save_compiled(&compiled_sib).unwrap();
+
+    assert!(store.compiled_config_path(&id("default")).is_file());
+    assert!(store.compiled_meta_path(&id("default")).is_file());
+    assert_eq!(
+        store.load_settings().unwrap().active_profile_id,
+        Some(id("default"))
+    );
+
+    // Deleting non-active `pt-with-overlay` keeps `active_profile_id == Some("default")`
+    // and frees `dns/dns-tc` to be deleted!
+    store.delete_profile(&id("pt-with-overlay")).unwrap();
+    assert_eq!(
+        store.load_settings().unwrap().active_profile_id,
+        Some(id("default"))
+    );
+    store.delete_module(ModuleKind::Dns, &id("dns-tc")).unwrap();
+
+    // Deleting active `default` clears `active_profile_id`, deletes `compiled/default.{json,meta.json}`,
+    // preserves `compiled/default.v2.{json,meta.json}`, and frees `linked-src`!
+    store.delete_profile(&id("default")).unwrap();
+    assert_eq!(store.load_settings().unwrap().active_profile_id, None);
+    assert!(!store.compiled_config_path(&id("default")).exists());
+    assert!(!store.compiled_meta_path(&id("default")).exists());
+    assert_eq!(store.load_compiled(&id("default")).unwrap(), None);
+    assert!(store.compiled_config_path(&id("default.v2")).is_file());
+    assert!(store.compiled_meta_path(&id("default.v2")).is_file());
+
+    store.delete_source(&id("linked-src")).unwrap();
 }
 
 #[cfg(unix)]

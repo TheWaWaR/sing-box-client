@@ -585,20 +585,36 @@ fn vpn_browser_request_to_value(b: &VpnBrowserRequest) -> Value {
 }
 
 fn vpn_auth_challenge_to_value(c: &VpnAuthChallenge) -> Value {
-    let challenge = match &c.challenge {
-        Some(vpn_auth_challenge::Challenge::Form(form)) => {
-            json!({ "kind": "form", "form": vpn_auth_form_to_value(form) })
-        }
-        Some(vpn_auth_challenge::Challenge::Browser(browser)) => {
-            json!({ "kind": "browser", "browser": vpn_browser_request_to_value(browser) })
-        }
-        Some(vpn_auth_challenge::Challenge::OpenUrl(url)) => {
-            json!({ "kind": "openUrl", "url": url })
-        }
-        None => Value::Null,
+    let (kind, auth_url, challenge) = match &c.challenge {
+        Some(vpn_auth_challenge::Challenge::Form(form)) => (
+            Value::String("form".to_owned()),
+            Value::Null,
+            json!({ "kind": "form", "form": vpn_auth_form_to_value(form) }),
+        ),
+        Some(vpn_auth_challenge::Challenge::Browser(browser)) => (
+            Value::String("browser".to_owned()),
+            if browser.url.is_empty() {
+                Value::Null
+            } else {
+                Value::String(browser.url.clone())
+            },
+            json!({ "kind": "browser", "browser": vpn_browser_request_to_value(browser) }),
+        ),
+        Some(vpn_auth_challenge::Challenge::OpenUrl(url)) => (
+            Value::String("openUrl".to_owned()),
+            if url.is_empty() {
+                Value::Null
+            } else {
+                Value::String(url.clone())
+            },
+            json!({ "kind": "openUrl", "url": url }),
+        ),
+        None => (Value::Null, Value::Null, Value::Null),
     };
     json!({
         "id": c.id,
+        "kind": kind,
+        "authUrl": auth_url,
         "banner": c.banner,
         "message": c.message,
         "error": c.error,
@@ -683,5 +699,70 @@ mod tests {
         assert_eq!(network_quality_phase_str(2), "upload");
         assert_eq!(network_quality_phase_str(3), "done");
         assert_eq!(network_quality_phase_str(-1), "unknown");
+    }
+
+    #[test]
+    fn vpn_auth_challenge_maps_open_url_browser_and_error_fields() {
+        let open_url_ep = VpnEndpointStatus {
+            endpoint_tag: "corp-oc".to_owned(),
+            endpoint_type: "openconnect".to_owned(),
+            protocol_name: "OpenConnect".to_owned(),
+            state: "authenticating".to_owned(),
+            state_text: "Waiting for SSO".to_owned(),
+            error: String::new(),
+            last_error: "token expired".to_owned(),
+            tunnel_info: None,
+            auth_challenge: Some(VpnAuthChallenge {
+                id: "ch-open".to_owned(),
+                banner: "Corp VPN".to_owned(),
+                message: "Complete login in browser".to_owned(),
+                error: "SSO session required".to_owned(),
+                deadline: 12345,
+                username: "alice".to_owned(),
+                challenge: Some(vpn_auth_challenge::Challenge::OpenUrl(
+                    "https://sso.corp.example/start".to_owned(),
+                )),
+            }),
+        };
+        let open_val = vpn_endpoint_to_value(&open_url_ep);
+        assert_eq!(open_val["authChallenge"]["kind"], "openUrl");
+        assert_eq!(
+            open_val["authChallenge"]["authUrl"],
+            "https://sso.corp.example/start"
+        );
+        assert_eq!(
+            open_val["authChallenge"]["challenge"]["url"],
+            "https://sso.corp.example/start"
+        );
+        assert_eq!(open_val["authChallenge"]["error"], "SSO session required");
+
+        let browser_ep = VpnEndpointStatus {
+            auth_challenge: Some(VpnAuthChallenge {
+                id: "ch-browser".to_owned(),
+                banner: String::new(),
+                message: "Sign in with SAML".to_owned(),
+                error: String::new(),
+                deadline: 0,
+                username: String::new(),
+                challenge: Some(vpn_auth_challenge::Challenge::Browser(VpnBrowserRequest {
+                    url: "https://idp.corp.example/saml".to_owned(),
+                    storage_id: "corp".to_owned(),
+                    mode: Some(vpn_browser_request::Mode::Callback(VpnBrowserCallback {
+                        prefixes: vec!["http://127.0.0.1:8085/cb".to_owned()],
+                    })),
+                })),
+            }),
+            ..open_url_ep
+        };
+        let browser_val = vpn_endpoint_to_value(&browser_ep);
+        assert_eq!(browser_val["authChallenge"]["kind"], "browser");
+        assert_eq!(
+            browser_val["authChallenge"]["authUrl"],
+            "https://idp.corp.example/saml"
+        );
+        assert_eq!(
+            browser_val["authChallenge"]["challenge"]["browser"]["url"],
+            "https://idp.corp.example/saml"
+        );
     }
 }

@@ -1,5 +1,4 @@
-import { Clipboard, computed, signal, Text, View } from "nsh";
-import type { ImportResultJs } from "sbx-native";
+import { Clipboard, computed, Text, View } from "nsh";
 import {
   ActionButton,
   ChipButton,
@@ -11,7 +10,8 @@ import {
   StatusBadge,
 } from "../components/Primitives";
 import type { AppStore } from "../state";
-import type { SourceRecord, SourceSnapshot, SourceWithSummary } from "../types";
+import type { SourceRecord, SourceWithSummary } from "../types";
+import { getSourcesDraftSession, type SourcesPendingSwitch } from "./authoringDrafts";
 
 type SourceKindTag = SourceRecord["kind"];
 
@@ -20,6 +20,10 @@ const SOURCE_KINDS: ReadonlyArray<{ kind: SourceKindTag; label: string }> = [
   { kind: "remote_json", label: "Remote JSON" },
   { kind: "remote_uri_list", label: "Remote URI List" },
 ];
+
+// Lazy-load snapshots above this threshold and window rendered rows per page (F-9).
+const LARGE_SNAPSHOT_LAZY_THRESHOLD = 50;
+const SNAPSHOT_PAGE_SIZE = 40;
 
 function kindBadgeLabel(kind: SourceKindTag): string {
   if (kind === "remote_json") return "remote_json";
@@ -30,7 +34,7 @@ function kindBadgeLabel(kind: SourceKindTag): string {
 function formatTimestamp(unixMs: number): string {
   if (!Number.isFinite(unixMs) || unixMs <= 0) return "never";
   try {
-    return new Date(unixMs).toISOString().replace("T", " ").slice(0, 19) + " UTC";
+    return `${new Date(unixMs).toISOString().replace("T", " ").slice(0, 19)} UTC`;
   } catch {
     return String(unixMs);
   }
@@ -69,28 +73,31 @@ export function SourcesScreen(props: { store: AppStore }) {
   const store = props.store;
   const terminal = isTerminal();
 
-  const selectedId = signal<string>("");
-  const creatingNew = signal<boolean>(false);
-
-  // Source create / edit draft signals
-  const draftId = signal("");
-  const draftName = signal("");
-  const draftKind = signal<SourceKindTag>("manual");
-  const draftUrl = signal("");
-  const draftHttpClient = signal("");
-  const draftUpdateInterval = signal("");
-  const draftEnabled = signal(true);
-  const draftNotes = signal("");
-  const formError = signal<string | null>(null);
-
-  // Import & refresh feedback
-  const importText = signal("");
-  const lastImportResult = signal<ImportResultJs | null>(null);
-  const refreshingRemote = signal(false);
-
-  // Cached snapshot inspector state
-  const snapshot = signal<SourceSnapshot | null>(null);
-  const snapshotFilter = signal("");
+  const session = getSourcesDraftSession(store);
+  const {
+    selectedId,
+    creatingNew,
+    pendingSwitch,
+    cleanSourceSig,
+    draftId,
+    draftName,
+    draftKind,
+    draftUrl,
+    draftHttpClient,
+    draftUpdateInterval,
+    draftEnabled,
+    draftNotes,
+    formError,
+    importText,
+    lastImportResult,
+    refreshingRemote,
+    snapshot,
+    snapshotLoadedForId,
+    inspectorExpanded,
+    snapshotFilter,
+    outboundPage,
+    endpointPage,
+  } = session;
 
   const selectedEntry = computed<SourceWithSummary | null>(() => {
     if (creatingNew()) return null;
@@ -98,16 +105,67 @@ export function SourcesScreen(props: { store: AppStore }) {
     return store.sources().find((item) => item.source.id === id) ?? null;
   });
 
-  function loadSnapshotFor(sourceId: string) {
+  function computeSourceSignature(): string {
+    return JSON.stringify([
+      creatingNew(),
+      selectedId(),
+      draftId(),
+      draftName(),
+      draftKind(),
+      draftUrl(),
+      draftHttpClient(),
+      draftUpdateInterval(),
+      draftEnabled(),
+      draftNotes(),
+    ]);
+  }
+
+  const isDirty = computed(() => {
+    if (!creatingNew() && !selectedEntry()) return false;
+    return computeSourceSignature() !== cleanSourceSig();
+  });
+
+  function loadSnapshotFor(sourceId: string, forceExpand = true) {
     if (!sourceId) {
       snapshot.set(null);
+      snapshotLoadedForId.set("");
+      inspectorExpanded.set(false);
       return;
     }
-    snapshot.set(store.getSnapshot(sourceId));
+    const loaded = store.getSnapshot(sourceId);
+    snapshot.set(loaded);
+    snapshotLoadedForId.set(sourceId);
+    outboundPage.set(0);
+    endpointPage.set(0);
+    if (forceExpand) {
+      inspectorExpanded.set(true);
+    }
+  }
+
+  function prepareSnapshotForSelection(entry: SourceWithSummary) {
+    outboundPage.set(0);
+    endpointPage.set(0);
+    const summary = entry.snapshotSummary;
+    if (!summary) {
+      snapshot.set(null);
+      snapshotLoadedForId.set(entry.source.id);
+      inspectorExpanded.set(false);
+      return;
+    }
+    const totalCount = summary.outboundsCount + summary.endpointsCount;
+    if (totalCount > LARGE_SNAPSHOT_LAZY_THRESHOLD) {
+      // Defer heavy JSON deserialization and node list mounting until requested (F-9).
+      snapshot.set(null);
+      snapshotLoadedForId.set("");
+      inspectorExpanded.set(false);
+    } else {
+      loadSnapshotFor(entry.source.id, true);
+    }
   }
 
   function loadSourceIntoDraft(src: SourceRecord) {
     formError.set(null);
+    pendingSwitch.set(null);
     creatingNew.set(false);
     draftId.set(src.id);
     draftName.set(src.name);
@@ -131,18 +189,23 @@ export function SourcesScreen(props: { store: AppStore }) {
       draftHttpClient.set("");
       draftUpdateInterval.set("");
     }
+    cleanSourceSig.set(computeSourceSignature());
   }
 
   function selectSource(entry: SourceWithSummary) {
     selectedId.set(entry.source.id);
     loadSourceIntoDraft(entry.source);
+    // Always clear transient import & filter inputs when switching Sources (F-3).
+    importText.set("");
+    snapshotFilter.set("");
     lastImportResult.set(null);
-    loadSnapshotFor(entry.source.id);
+    prepareSnapshotForSelection(entry);
   }
 
   function startNewSource() {
     creatingNew.set(true);
     selectedId.set("");
+    pendingSwitch.set(null);
     formError.set(null);
     draftId.set("");
     draftName.set("");
@@ -152,23 +215,76 @@ export function SourcesScreen(props: { store: AppStore }) {
     draftUpdateInterval.set("");
     draftEnabled.set(true);
     draftNotes.set("");
+    // Always clear transient import & filter inputs when starting a new Source (F-3).
+    importText.set("");
+    snapshotFilter.set("");
     lastImportResult.set(null);
     snapshot.set(null);
+    snapshotLoadedForId.set("");
+    inspectorExpanded.set(false);
+    outboundPage.set(0);
+    endpointPage.set(0);
+    cleanSourceSig.set(computeSourceSignature());
   }
 
-  const initialSources = store.sources();
-  if (initialSources.length > 0) {
-    selectSource(initialSources[0]!);
+  function requestSelectSource(entry: SourceWithSummary) {
+    if (!creatingNew() && selectedId() === entry.source.id) {
+      pendingSwitch.set(null);
+      return;
+    }
+    if (isDirty()) {
+      pendingSwitch.set({ type: "select_source", sourceId: entry.source.id });
+      return;
+    }
+    selectSource(entry);
   }
 
-  function handleSaveSource() {
+  function requestStartNewSource() {
+    if (creatingNew() && !isDirty()) {
+      pendingSwitch.set(null);
+      return;
+    }
+    if (isDirty()) {
+      pendingSwitch.set({ type: "new_source" });
+      return;
+    }
+    startNewSource();
+  }
+
+  function executePendingSwitch(target: SourcesPendingSwitch) {
+    pendingSwitch.set(null);
+    if (target.type === "select_source") {
+      const found = store.sources().find((item) => item.source.id === target.sourceId);
+      if (found) {
+        selectSource(found);
+      }
+    } else {
+      startNewSource();
+    }
+  }
+
+  // Initialize once per AppStore session; preserve active drafts across tab switches & modals (F-3).
+  if (!session.initialized) {
+    session.initialized = true;
+    const initialSources = store.sources();
+    if (initialSources.length > 0) {
+      selectSource(initialSources[0]!);
+    }
+  } else if (!creatingNew() && !selectedEntry()) {
+    const remaining = store.sources();
+    if (remaining.length > 0) {
+      selectSource(remaining[0]!);
+    }
+  }
+
+  function handleSaveSource(): boolean {
     formError.set(null);
     const id = draftId().trim();
     const name = draftName().trim() || id;
     const kind = draftKind();
     if (!id) {
       formError.set("Source ID is required (e.g. my-nodes).");
-      return;
+      return false;
     }
 
     const intervalRaw = draftUpdateInterval().trim();
@@ -177,7 +293,7 @@ export function SourcesScreen(props: { store: AppStore }) {
       const parsed = Number.parseInt(intervalRaw, 10);
       if (!Number.isFinite(parsed) || parsed < 0) {
         formError.set("Update interval must be a non-negative integer in seconds.");
-        return;
+        return false;
       }
       updateIntervalSecs = parsed;
     }
@@ -195,7 +311,7 @@ export function SourcesScreen(props: { store: AppStore }) {
       const url = draftUrl().trim();
       if (!url) {
         formError.set("URL is required for remote Sources.");
-        return;
+        return false;
       }
       if (kind === "remote_json") {
         record = {
@@ -226,10 +342,17 @@ export function SourcesScreen(props: { store: AppStore }) {
       creatingNew.set(false);
       selectedId.set(record.id);
       loadSourceIntoDraft(record);
-      loadSnapshotFor(record.id);
+      const savedEntry = store.sources().find((item) => item.source.id === record.id);
+      if (savedEntry) {
+        prepareSnapshotForSelection(savedEntry);
+      } else {
+        loadSnapshotFor(record.id, false);
+      }
+      return true;
     } catch (e) {
       formError.set(String(e));
       store.showError(String(e));
+      return false;
     }
   }
 
@@ -238,7 +361,11 @@ export function SourcesScreen(props: { store: AppStore }) {
       const updated: SourceRecord = { ...src, enabled: nextEnabled };
       store.saveSource(updated);
       if (selectedId() === src.id && !creatingNew()) {
+        const wasDirty = isDirty();
         draftEnabled.set(nextEnabled);
+        if (!wasDirty) {
+          cleanSourceSig.set(computeSourceSignature());
+        }
       }
     } catch (e) {
       store.showError(String(e));
@@ -248,6 +375,8 @@ export function SourcesScreen(props: { store: AppStore }) {
   function resetSourceDrafts() {
     creatingNew.set(false);
     selectedId.set("");
+    pendingSwitch.set(null);
+    cleanSourceSig.set("");
     formError.set(null);
     draftId.set("");
     draftName.set("");
@@ -260,7 +389,11 @@ export function SourcesScreen(props: { store: AppStore }) {
     importText.set("");
     lastImportResult.set(null);
     snapshot.set(null);
+    snapshotLoadedForId.set("");
+    inspectorExpanded.set(false);
     snapshotFilter.set("");
+    outboundPage.set(0);
+    endpointPage.set(0);
   }
 
   function handleDeleteSource(id: string) {
@@ -286,7 +419,7 @@ export function SourcesScreen(props: { store: AppStore }) {
       const res = await store.fetchRemoteSource(sourceId);
       if (selectedId() !== sourceId || creatingNew()) return;
       lastImportResult.set(res);
-      loadSnapshotFor(sourceId);
+      loadSnapshotFor(sourceId, true);
     } catch (e) {
       if (selectedId() === sourceId && !creatingNew()) {
         formError.set(String(e));
@@ -325,11 +458,21 @@ export function SourcesScreen(props: { store: AppStore }) {
     try {
       const res = store.importNodesToSource(id, raw);
       lastImportResult.set(res);
-      loadSnapshotFor(id);
+      loadSnapshotFor(id, true);
       importText.set("");
     } catch (e) {
       formError.set(String(e));
       store.showError(String(e));
+    }
+  }
+
+  function updateSnapshotFilter(query: string) {
+    snapshotFilter.set(query);
+    outboundPage.set(0);
+    endpointPage.set(0);
+    const curId = selectedId();
+    if (query.trim().length > 0 && curId && snapshotLoadedForId() !== curId) {
+      loadSnapshotFor(curId, true);
     }
   }
 
@@ -346,6 +489,19 @@ export function SourcesScreen(props: { store: AppStore }) {
     });
   });
 
+  const outboundTotalPages = computed(() =>
+    Math.max(1, Math.ceil(filteredOutbounds().length / SNAPSHOT_PAGE_SIZE)),
+  );
+
+  const clampedOutboundPage = computed(() =>
+    Math.max(0, Math.min(outboundPage(), outboundTotalPages() - 1)),
+  );
+
+  const pagedOutbounds = computed(() => {
+    const start = clampedOutboundPage() * SNAPSHOT_PAGE_SIZE;
+    return filteredOutbounds().slice(start, start + SNAPSHOT_PAGE_SIZE);
+  });
+
   const filteredEndpoints = computed(() => {
     const snap = snapshot();
     if (!snap) return [];
@@ -358,6 +514,21 @@ export function SourcesScreen(props: { store: AppStore }) {
     });
   });
 
+  const endpointTotalPages = computed(() =>
+    Math.max(1, Math.ceil(filteredEndpoints().length / SNAPSHOT_PAGE_SIZE)),
+  );
+
+  const clampedEndpointPage = computed(() =>
+    Math.max(0, Math.min(endpointPage(), endpointTotalPages() - 1)),
+  );
+
+  const pagedEndpoints = computed(() => {
+    const start = clampedEndpointPage() * SNAPSHOT_PAGE_SIZE;
+    return filteredEndpoints().slice(start, start + SNAPSHOT_PAGE_SIZE);
+  });
+
+  const currentSnapshotSummary = computed(() => selectedEntry()?.snapshotSummary ?? null);
+
   const sourceListSection = (
     <SectionCard
       title="Sources"
@@ -366,7 +537,7 @@ export function SourcesScreen(props: { store: AppStore }) {
         <ActionButton
           label="+ New Source"
           variant="primary"
-          onPress={startNewSource}
+          onPress={requestStartNewSource}
           testId="btn-new-source"
         />
       }
@@ -385,7 +556,7 @@ export function SourcesScreen(props: { store: AppStore }) {
                     : "bg-card border border-border rounded"
                 }
                 style={{ padding: terminal ? 6 : 10, gap: 6, cursor: "pointer" }}
-                onPress={() => selectSource(entry())}
+                onPress={() => requestSelectSource(entry())}
                 testID={`source-item-${src().id}`}
               >
                 <View
@@ -403,7 +574,10 @@ export function SourcesScreen(props: { store: AppStore }) {
                       {src().id}
                     </Text>
                   </View>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                    <If when={isSelected() && isDirty()}>
+                      <StatusBadge label="Unsaved" tone="warn" />
+                    </If>
                     <StatusBadge
                       label={kindBadgeLabel(src().kind)}
                       tone={src().kind === "manual" ? "muted" : "accent"}
@@ -459,6 +633,50 @@ export function SourcesScreen(props: { store: AppStore }) {
 
   const detailColumn = (
     <View style={{ flex: 1, gap: terminal ? 8 : 12 }}>
+      <If when={pendingSwitch()}>
+        {(pending) => (
+          <View
+            testID="source-unsaved-confirm"
+            class="bg-card border border-primary rounded"
+            style={{ padding: 10, gap: 8 }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <StatusBadge label="Unsaved Changes" tone="warn" />
+              <Text class="text-foreground font-semibold">
+                {creatingNew()
+                  ? "New Source form has unsaved edits. Save before switching?"
+                  : `Source "${selectedId()}" has unsaved edits. Save before switching?`}
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              <ActionButton
+                label="Save & Switch"
+                variant="primary"
+                onPress={() => {
+                  const target = pending();
+                  if (handleSaveSource()) {
+                    executePendingSwitch(target);
+                  }
+                }}
+                testId="btn-source-save-and-switch"
+              />
+              <ActionButton
+                label="Discard Changes"
+                variant="danger"
+                onPress={() => executePendingSwitch(pending())}
+                testId="btn-source-discard-switch"
+              />
+              <ActionButton
+                label="Cancel"
+                variant="secondary"
+                onPress={() => pendingSwitch.set(null)}
+                testId="btn-source-cancel-switch"
+              />
+            </View>
+          </View>
+        )}
+      </If>
+
       <If when={formError()}>
         {(err) => (
           <View
@@ -474,11 +692,16 @@ export function SourcesScreen(props: { store: AppStore }) {
         title={creatingNew() ? "Create New Source" : `Source Settings: ${draftId() || "None"}`}
         subtitle="Sources refresh outbounds and endpoints independently without altering Routing, DNS, or Ingress"
         actions={
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+            <If when={isDirty()}>
+              <StatusBadge label="Unsaved Changes" tone="warn" testId="badge-source-dirty" />
+            </If>
             <ActionButton
               label="Save Source"
               variant="primary"
-              onPress={handleSaveSource}
+              onPress={() => {
+                handleSaveSource();
+              }}
               testId="btn-save-source"
             />
             <If
@@ -688,18 +911,29 @@ export function SourcesScreen(props: { store: AppStore }) {
           subtitle={
             snapshot()
               ? `${snapshot()!.outbounds.length} outbounds, ${snapshot()!.endpoints.length} endpoints`
-              : "No cached snapshot on disk yet"
+              : currentSnapshotSummary()
+                ? `${currentSnapshotSummary()!.outboundsCount} outbounds, ${currentSnapshotSummary()!.endpointsCount} endpoints (lazy-loaded)`
+                : "No cached snapshot on disk yet"
           }
           actions={
-            <ActionButton
-              label="Reload Snapshot"
-              variant="ghost"
-              onPress={() => loadSnapshotFor(selectedId())}
-            />
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              <If when={Boolean(snapshot())}>
+                <ActionButton
+                  label={inspectorExpanded() ? "Collapse Nodes" : "Expand Nodes"}
+                  variant="secondary"
+                  onPress={() => inspectorExpanded.set(!inspectorExpanded())}
+                />
+              </If>
+              <ActionButton
+                label="Reload Snapshot"
+                variant="ghost"
+                onPress={() => loadSnapshotFor(selectedId(), true)}
+              />
+            </View>
           }
         >
           <If
-            when={snapshot()}
+            when={Boolean(snapshot() || currentSnapshotSummary())}
             else={
               <Text class="text-muted-foreground">
                 Import nodes above or press "Refresh Now" on a remote Source to populate the cached
@@ -707,113 +941,240 @@ export function SourcesScreen(props: { store: AppStore }) {
               </Text>
             }
           >
-            {(snap) => (
-              <View style={{ gap: 10 }}>
-                <View style={{ gap: 4 }}>
-                  <KeyValueRow
-                    label="Fetched At"
-                    value={formatTimestamp(snap().fetched_at_unix_ms)}
-                    mono
-                  />
-                  <KeyValueRow label="Content Hash" value={snap().content_hash} mono />
-                </View>
-
-                <FieldInput
-                  label="Filter Nodes"
-                  value={snapshotFilter()}
-                  placeholder="Filter by tag, type, or server..."
-                  onChange={(v) => snapshotFilter.set(v)}
+            <View style={{ gap: 10 }}>
+              <View style={{ gap: 4 }}>
+                <KeyValueRow
+                  label="Fetched At"
+                  value={formatTimestamp(
+                    snapshot()?.fetched_at_unix_ms ??
+                      currentSnapshotSummary()?.fetchedAtUnixMs ??
+                      0,
+                  )}
+                  mono
                 />
-
-                <View style={{ gap: 6 }}>
-                  <Text class="text-foreground font-semibold">
-                    Outbounds ({filteredOutbounds().length})
-                  </Text>
-                  <If
-                    when={filteredOutbounds().length > 0}
-                    else={<Text class="text-muted-foreground">No outbounds match.</Text>}
-                  >
-                    <View style={{ gap: 4 }}>
-                      <Each of={filteredOutbounds()} key="index">
-                        {(ob) => (
-                          <View
-                            class="border border-border rounded bg-card"
-                            style={{
-                              padding: terminal ? 4 : 8,
-                              flexDirection: "row",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              flexWrap: "wrap",
-                              gap: 6,
-                            }}
-                          >
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                              <StatusBadge
-                                label={String(ob().type ?? "unknown")}
-                                tone="accent"
-                              />
-                              <Text class="text-foreground font-semibold">
-                                {String(ob().tag ?? "(untagged)")}
-                              </Text>
-                            </View>
-                            <Text
-                              class="text-muted-foreground"
-                              style={{ fontFamily: "monospace", fontSize: 12 }}
-                            >
-                              {summarizeNodeEndpoint(ob())}
-                            </Text>
-                          </View>
-                        )}
-                      </Each>
-                    </View>
-                  </If>
-                </View>
-
-                <View style={{ gap: 6 }}>
-                  <Text class="text-foreground font-semibold">
-                    Endpoints ({filteredEndpoints().length})
-                  </Text>
-                  <If
-                    when={filteredEndpoints().length > 0}
-                    else={<Text class="text-muted-foreground">No endpoints match.</Text>}
-                  >
-                    <View style={{ gap: 4 }}>
-                      <Each of={filteredEndpoints()} key="index">
-                        {(ep) => (
-                          <View
-                            class="border border-border rounded bg-card"
-                            style={{
-                              padding: terminal ? 4 : 8,
-                              flexDirection: "row",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              flexWrap: "wrap",
-                              gap: 6,
-                            }}
-                          >
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                              <StatusBadge
-                                label={String(ep().type ?? "endpoint")}
-                                tone="ok"
-                              />
-                              <Text class="text-foreground font-semibold">
-                                {String(ep().tag ?? "(untagged)")}
-                              </Text>
-                            </View>
-                            <Text
-                              class="text-muted-foreground"
-                              style={{ fontFamily: "monospace", fontSize: 12 }}
-                            >
-                              {summarizeNodeEndpoint(ep())}
-                            </Text>
-                          </View>
-                        )}
-                      </Each>
-                    </View>
-                  </If>
-                </View>
+                <KeyValueRow
+                  label="Content Hash"
+                  value={
+                    snapshot()?.content_hash ?? currentSnapshotSummary()?.contentHash ?? "—"
+                  }
+                  mono
+                />
               </View>
-            )}
+
+              <FieldInput
+                label="Filter Nodes"
+                value={snapshotFilter()}
+                placeholder="Filter by tag, type, or server..."
+                onChange={updateSnapshotFilter}
+              />
+
+              <If
+                when={Boolean(snapshot()) && inspectorExpanded()}
+                else={
+                  <View
+                    class="bg-muted/30 border border-border rounded"
+                    style={{
+                      padding: 10,
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                    }}
+                  >
+                    <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                      {snapshot()
+                        ? `Node list collapsed (${snapshot()!.outbounds.length + snapshot()!.endpoints.length} total nodes).`
+                        : `Large snapshot (${(currentSnapshotSummary()?.outboundsCount ?? 0) + (currentSnapshotSummary()?.endpointsCount ?? 0)} nodes) deferred to keep navigation instant.`}
+                    </Text>
+                    <ActionButton
+                      label={
+                        snapshot()
+                          ? "Show Nodes"
+                          : `Inspect Nodes (${(currentSnapshotSummary()?.outboundsCount ?? 0) + (currentSnapshotSummary()?.endpointsCount ?? 0)})`
+                      }
+                      variant="primary"
+                      onPress={() => {
+                        if (snapshot()) {
+                          inspectorExpanded.set(true);
+                        } else {
+                          loadSnapshotFor(selectedId(), true);
+                        }
+                      }}
+                      testId="btn-inspect-snapshot-nodes"
+                    />
+                  </View>
+                }
+              >
+                <View style={{ gap: 10 }}>
+                  <View style={{ gap: 6 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        flexWrap: "wrap",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <Text class="text-foreground font-semibold">
+                        {`Outbounds (${filteredOutbounds().length})`}
+                      </Text>
+                      <If when={filteredOutbounds().length > SNAPSHOT_PAGE_SIZE}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                          <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                            {`${clampedOutboundPage() * SNAPSHOT_PAGE_SIZE + 1}–${Math.min(
+                              (clampedOutboundPage() + 1) * SNAPSHOT_PAGE_SIZE,
+                              filteredOutbounds().length,
+                            )} of ${filteredOutbounds().length} (Page ${clampedOutboundPage() + 1}/${outboundTotalPages()})`}
+                          </Text>
+                          <ActionButton
+                            label="Prev"
+                            variant="secondary"
+                            disabled={clampedOutboundPage() === 0}
+                            onPress={() =>
+                              outboundPage.set(Math.max(0, clampedOutboundPage() - 1))
+                            }
+                          />
+                          <ActionButton
+                            label="Next"
+                            variant="secondary"
+                            disabled={clampedOutboundPage() + 1 >= outboundTotalPages()}
+                            onPress={() =>
+                              outboundPage.set(
+                                Math.min(outboundTotalPages() - 1, clampedOutboundPage() + 1),
+                              )
+                            }
+                          />
+                        </View>
+                      </If>
+                    </View>
+
+                    <If
+                      when={filteredOutbounds().length > 0}
+                      else={<Text class="text-muted-foreground">No outbounds match.</Text>}
+                    >
+                      <View style={{ gap: 4 }}>
+                        <Each of={pagedOutbounds()} key="index">
+                          {(ob) => (
+                            <View
+                              class="border border-border rounded bg-card"
+                              style={{
+                                padding: terminal ? 4 : 8,
+                                flexDirection: "row",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                flexWrap: "wrap",
+                                gap: 6,
+                              }}
+                            >
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                <StatusBadge
+                                  label={String(ob().type ?? "unknown")}
+                                  tone="accent"
+                                />
+                                <Text class="text-foreground font-semibold">
+                                  {String(ob().tag ?? "(untagged)")}
+                                </Text>
+                              </View>
+                              <Text
+                                class="text-muted-foreground"
+                                style={{ fontFamily: "monospace", fontSize: 12 }}
+                              >
+                                {summarizeNodeEndpoint(ob())}
+                              </Text>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </If>
+                  </View>
+
+                  <View style={{ gap: 6 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        flexWrap: "wrap",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <Text class="text-foreground font-semibold">
+                        {`Endpoints (${filteredEndpoints().length})`}
+                      </Text>
+                      <If when={filteredEndpoints().length > SNAPSHOT_PAGE_SIZE}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                          <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                            {`${clampedEndpointPage() * SNAPSHOT_PAGE_SIZE + 1}–${Math.min(
+                              (clampedEndpointPage() + 1) * SNAPSHOT_PAGE_SIZE,
+                              filteredEndpoints().length,
+                            )} of ${filteredEndpoints().length} (Page ${clampedEndpointPage() + 1}/${endpointTotalPages()})`}
+                          </Text>
+                          <ActionButton
+                            label="Prev"
+                            variant="secondary"
+                            disabled={clampedEndpointPage() === 0}
+                            onPress={() =>
+                              endpointPage.set(Math.max(0, clampedEndpointPage() - 1))
+                            }
+                          />
+                          <ActionButton
+                            label="Next"
+                            variant="secondary"
+                            disabled={clampedEndpointPage() + 1 >= endpointTotalPages()}
+                            onPress={() =>
+                              endpointPage.set(
+                                Math.min(endpointTotalPages() - 1, clampedEndpointPage() + 1),
+                              )
+                            }
+                          />
+                        </View>
+                      </If>
+                    </View>
+
+                    <If
+                      when={filteredEndpoints().length > 0}
+                      else={<Text class="text-muted-foreground">No endpoints match.</Text>}
+                    >
+                      <View style={{ gap: 4 }}>
+                        <Each of={pagedEndpoints()} key="index">
+                          {(ep) => (
+                            <View
+                              class="border border-border rounded bg-card"
+                              style={{
+                                padding: terminal ? 4 : 8,
+                                flexDirection: "row",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                flexWrap: "wrap",
+                                gap: 6,
+                              }}
+                            >
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                <StatusBadge
+                                  label={String(ep().type ?? "endpoint")}
+                                  tone="ok"
+                                />
+                                <Text class="text-foreground font-semibold">
+                                  {String(ep().tag ?? "(untagged)")}
+                                </Text>
+                              </View>
+                              <Text
+                                class="text-muted-foreground"
+                                style={{ fontFamily: "monospace", fontSize: 12 }}
+                              >
+                                {summarizeNodeEndpoint(ep())}
+                              </Text>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </If>
+                  </View>
+                </View>
+              </If>
+            </View>
           </If>
         </SectionCard>
       </If>

@@ -1,4 +1,4 @@
-import { Clipboard, computed, signal, Text, View } from "nsh";
+import { Clipboard, computed, openUrl, signal, Text, View } from "nsh";
 import {
   ActionButton,
   ChipButton,
@@ -106,6 +106,7 @@ export function ToolsScreen(props: { store: AppStore }) {
 
   // Tailscale & VPN form drafts keyed by `${endpointTag}:${challengeId}:${submissionKey}`
   const vpnDrafts = signal<Record<string, string>>({});
+  const vpnCallbackUrls = signal<Record<string, string>>({});
   const vpnSubmitting = signal<string | null>(null);
 
   // Binaries install state
@@ -184,12 +185,35 @@ export function ToolsScreen(props: { store: AppStore }) {
     }
   }
 
-  async function copyAuthUrl(url: string) {
+  async function copyAuthUrl(url: string, label = "Tailscale auth URL") {
     try {
       await Clipboard.writeText(url);
-      store.showNotice("Copied Tailscale auth URL to clipboard");
+      store.showNotice(`Copied ${label} to clipboard`);
     } catch (err) {
-      store.showError(`Failed to copy auth URL: ${String(err)}`);
+      store.showError(`Failed to copy ${label}: ${String(err)}`);
+    }
+  }
+
+  async function openExternalAuthUrl(url: string) {
+    const trimmed = url.trim();
+    if (!/^https?:\/\//i.test(trimmed)) {
+      store.showError("Refusing to open non-HTTP(S) authentication URL.");
+      return;
+    }
+    try {
+      const res = await openUrl(trimmed);
+      if (res.opened) {
+        store.showNotice("Opened authentication URL in browser");
+        return;
+      }
+    } catch {
+      // Fall back to copying URL when openUrl capability or desktop handler is unavailable.
+    }
+    try {
+      await Clipboard.writeText(trimmed);
+      store.showNotice("Browser launch unavailable; copied authentication URL to clipboard");
+    } catch (err) {
+      store.showError(`Failed to open authentication URL: ${String(err)}`);
     }
   }
 
@@ -276,6 +300,32 @@ export function ToolsScreen(props: { store: AppStore }) {
         }
       }
       vpnDrafts.set(remaining);
+      vpnSubmitting.set(null);
+    }
+  }
+
+  async function submitVpnBrowserCallback(ep: VpnEndpointInfo) {
+    if (!ep.challengeId) return;
+    const key = `${ep.endpointTag}:${ep.challengeId}`;
+    const finalUrl = (vpnCallbackUrls()[key] ?? "").trim();
+    if (!finalUrl) {
+      store.showError("Enter the completed browser callback URL to submit.");
+      return;
+    }
+    vpnSubmitting.set(ep.endpointTag);
+    try {
+      await store.client.submitVpnAuth(
+        ep.endpointTag,
+        ep.challengeId,
+        JSON.stringify({ browser: { finalUrl } }),
+      );
+      const next = { ...vpnCallbackUrls() };
+      delete next[key];
+      vpnCallbackUrls.set(next);
+      store.showNotice(`Submitted browser SSO result for ${ep.endpointTag}`);
+    } catch (err) {
+      store.showError(String(err));
+    } finally {
       vpnSubmitting.set(null);
     }
   }
@@ -728,60 +778,151 @@ export function ToolsScreen(props: { store: AppStore }) {
 
                         <If
                           when={
-                            Boolean(ep().challengeId) &&
+                            Boolean(ep().challengeId) ||
+                            Boolean(ep().challengeUrl) ||
+                            Boolean(ep().challengeError) ||
                             (ep().challengeFields?.length ?? 0) > 0
                           }
                         >
                           <View class="flex-col gap-2 rounded border border-border bg-background/60 p-2.5">
+                            <If when={Boolean(ep().challengeBanner)}>
+                              <Text class="text-xs text-muted-foreground">
+                                {ep().challengeBanner ?? ""}
+                              </Text>
+                            </If>
+
                             <Text class="text-xs font-semibold text-foreground">
                               {ep().challengeMessage || "Authentication Required"}
                             </Text>
 
-                            <Each
-                              of={ep().challengeFields ?? []}
-                              key={(f) => f.submissionKey}
-                            >
-                              {(field) => (
-                                <FieldInput
-                                  label={field().label || field().submissionKey}
-                                  value={getVpnFieldValue(
-                                    ep().endpointTag,
-                                    ep().challengeId ?? "",
-                                    field().submissionKey,
-                                    field().value,
-                                  )}
-                                  secure={
-                                    SENSITIVE_VPN_FIELD_RE.test(field().kind) ||
-                                    SENSITIVE_VPN_FIELD_RE.test(field().submissionKey)
-                                  }
-                                  onChange={(v) =>
-                                    setVpnFieldValue(
-                                      ep().endpointTag,
-                                      ep().challengeId ?? "",
-                                      field().submissionKey,
-                                      v,
-                                    )
-                                  }
-                                  testId={`vpn-field-${ep().endpointTag}-${field().submissionKey}`}
-                                />
-                              )}
-                            </Each>
+                            <If when={Boolean(ep().challengeError)}>
+                              <Text class="text-xs text-destructive">
+                                {ep().challengeError ?? ""}
+                              </Text>
+                            </If>
 
-                            <View class="flex-row justify-end">
-                              <ActionButton
-                                label={
-                                  vpnSubmitting() === ep().endpointTag
-                                    ? "Submitting..."
-                                    : "Submit Auth"
-                                }
-                                variant="primary"
-                                disabled={vpnSubmitting() === ep().endpointTag}
-                                onPress={() => {
-                                  void submitVpnChallenge(ep());
-                                }}
-                                testId={`vpn-submit-${ep().endpointTag}`}
-                              />
-                            </View>
+                            <If when={Boolean(ep().challengeUrl)}>
+                              <View class="flex-col gap-1.5 rounded border border-border/70 bg-muted/30 p-2">
+                                <Text
+                                  class="text-xs text-foreground"
+                                  style={{ fontFamily: "monospace" }}
+                                >
+                                  {ep().challengeUrl ?? ""}
+                                </Text>
+                                <View class="flex-row flex-wrap items-center gap-1.5">
+                                  <ActionButton
+                                    label="Open URL"
+                                    variant="primary"
+                                    onPress={() => {
+                                      void openExternalAuthUrl(ep().challengeUrl ?? "");
+                                    }}
+                                    testId={`vpn-open-url-${ep().endpointTag}`}
+                                  />
+                                  <ActionButton
+                                    label="Copy URL"
+                                    variant="secondary"
+                                    onPress={() => {
+                                      void copyAuthUrl(
+                                        ep().challengeUrl ?? "",
+                                        "VPN SSO URL",
+                                      );
+                                    }}
+                                    testId={`vpn-copy-url-${ep().endpointTag}`}
+                                  />
+                                </View>
+                              </View>
+                            </If>
+
+                            <If
+                              when={
+                                ep().challengeKind === "browser" &&
+                                Boolean(ep().challengeId)
+                              }
+                            >
+                              <View class="flex-col gap-1.5">
+                                <FieldInput
+                                  label="Completed Callback / Redirect URL"
+                                  value={
+                                    vpnCallbackUrls()[
+                                      `${ep().endpointTag}:${ep().challengeId ?? ""}`
+                                    ] ?? ""
+                                  }
+                                  placeholder="Paste callback URL after browser SSO if prompted..."
+                                  onChange={(v) =>
+                                    vpnCallbackUrls.set({
+                                      ...vpnCallbackUrls(),
+                                      [`${ep().endpointTag}:${ep().challengeId ?? ""}`]: v,
+                                    })
+                                  }
+                                  testId={`vpn-callback-url-${ep().endpointTag}`}
+                                />
+                                <View class="flex-row justify-end">
+                                  <ActionButton
+                                    label={
+                                      vpnSubmitting() === ep().endpointTag
+                                        ? "Submitting..."
+                                        : "Submit Callback URL"
+                                    }
+                                    variant="secondary"
+                                    disabled={vpnSubmitting() === ep().endpointTag}
+                                    onPress={() => {
+                                      void submitVpnBrowserCallback(ep());
+                                    }}
+                                    testId={`vpn-browser-submit-${ep().endpointTag}`}
+                                  />
+                                </View>
+                              </View>
+                            </If>
+
+                            <If when={(ep().challengeFields?.length ?? 0) > 0}>
+                              <View class="flex-col gap-2">
+                                <Each
+                                  of={ep().challengeFields ?? []}
+                                  key={(f) => f.submissionKey}
+                                >
+                                  {(field) => (
+                                    <FieldInput
+                                      label={field().label || field().submissionKey}
+                                      value={getVpnFieldValue(
+                                        ep().endpointTag,
+                                        ep().challengeId ?? "",
+                                        field().submissionKey,
+                                        field().value,
+                                      )}
+                                      secure={
+                                        SENSITIVE_VPN_FIELD_RE.test(field().kind) ||
+                                        SENSITIVE_VPN_FIELD_RE.test(field().submissionKey)
+                                      }
+                                      onChange={(v) =>
+                                        setVpnFieldValue(
+                                          ep().endpointTag,
+                                          ep().challengeId ?? "",
+                                          field().submissionKey,
+                                          v,
+                                        )
+                                      }
+                                      testId={`vpn-field-${ep().endpointTag}-${field().submissionKey}`}
+                                    />
+                                  )}
+                                </Each>
+
+                                <View class="flex-row justify-end">
+                                  <ActionButton
+                                    label={
+                                      vpnSubmitting() === ep().endpointTag
+                                        ? "Submitting..."
+                                        : "Submit Auth"
+                                    }
+                                    variant="primary"
+                                    disabled={vpnSubmitting() === ep().endpointTag}
+                                    onPress={() => {
+                                      void submitVpnChallenge(ep());
+                                    }}
+                                    testId={`vpn-submit-${ep().endpointTag}`}
+                                  />
+                                </View>
+                              </View>
+                            </If>
                           </View>
                         </If>
                       </View>

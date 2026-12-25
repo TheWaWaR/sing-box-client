@@ -405,15 +405,71 @@ export function AppShell(props: AppShellProps): JSX.Element {
     return status.daemonAvailable;
   };
 
+  let cycleCandidateIdx: number | null = null;
+  let lastObservedActiveTargetId: string | null = null;
+  let cyclingTargets = false;
+
   const cycleTarget = () => {
     const targets = props.store.settings().targets;
     if (targets.length <= 1) return;
     const active = resolveActiveTarget(props.store);
-    const idx = active ? targets.findIndex((t) => t.id === active.id) : -1;
-    const next = targets[(idx + 1) % targets.length];
-    if (next) {
-      void props.store.switchTarget(next.id);
+    const activeId = active?.id ?? null;
+    if (activeId !== lastObservedActiveTargetId) {
+      lastObservedActiveTargetId = activeId;
+      cycleCandidateIdx = null;
     }
+
+    const activeIdx = active ? targets.findIndex((t) => t.id === active.id) : 0;
+    const baseIdx =
+      cycleCandidateIdx !== null &&
+      cycleCandidateIdx >= 0 &&
+      cycleCandidateIdx < targets.length
+        ? cycleCandidateIdx
+        : activeIdx >= 0
+          ? activeIdx
+          : 0;
+
+    const nextIdx = (baseIdx + 1) % targets.length;
+    cycleCandidateIdx = nextIdx;
+
+    if (cyclingTargets) {
+      const immediate = targets[nextIdx];
+      if (immediate) {
+        void props.store.switchTarget(immediate.id);
+      }
+      return;
+    }
+
+    cyclingTargets = true;
+    void (async () => {
+      try {
+        let candidateIdx = nextIdx;
+        for (let attempt = 0; attempt < targets.length; attempt += 1) {
+          const currentTargets = props.store.settings().targets;
+          if (currentTargets.length <= 1) break;
+          const normalizedIdx = candidateIdx % currentTargets.length;
+          const candidate = currentTargets[normalizedIdx];
+          if (!candidate) break;
+          cycleCandidateIdx = normalizedIdx;
+
+          await props.store.switchTarget(candidate.id);
+          const status = props.store.targetStatus();
+          if (status?.targetId === candidate.id && status.connected) {
+            lastObservedActiveTargetId = candidate.id;
+            cycleCandidateIdx = null;
+            return;
+          }
+
+          candidateIdx = (normalizedIdx + 1) % currentTargets.length;
+          cycleCandidateIdx = candidateIdx;
+          if (currentTargets[candidateIdx]?.id === activeId) {
+            break;
+          }
+        }
+      } finally {
+        cyclingTargets = false;
+      }
+    })();
   };
 
   if (terminal) {

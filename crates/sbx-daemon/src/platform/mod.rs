@@ -128,24 +128,43 @@ pub trait PlatformOps: Send + Sync {
     fn get_system_proxy(&self) -> SystemProxyState;
     fn set_system_proxy(&self, req: &SetSystemProxyRequest) -> Result<SystemProxyState, String>;
     fn get_service_install_status(&self) -> ServiceInstallStatus;
+
+    /// Records an authenticated non-root Unix peer UID observed over local IPC so privileged
+    /// daemons without an explicit `--owner-uid` still target the desktop user's proxy session.
+    fn record_peer_uid(&self, _uid: u32) {}
+
+    /// Records an authenticated Windows Named Pipe client SID observed over local IPC so Session 0
+    /// privileged daemons target `HKEY_USERS\<SID>\...` instead of `LocalSystem` `HKCU`.
+    fn record_peer_sid(&self, _sid: &str) {}
 }
 
-/// Returns the platform-specific implementation for the current OS.
+/// Returns the platform-specific implementation for the current OS (unprivileged default).
 pub fn create_platform_ops() -> Arc<dyn PlatformOps> {
+    create_platform_ops_with_options(false, None)
+}
+
+/// Returns the platform-specific implementation configured with daemon privilege & owner context.
+pub fn create_platform_ops_with_options(
+    privileged: bool,
+    owner_uid: Option<u32>,
+) -> Arc<dyn PlatformOps> {
     #[cfg(target_os = "linux")]
     {
-        Arc::new(linux::LinuxPlatformOps)
+        Arc::new(linux::LinuxPlatformOps::new(privileged, owner_uid))
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = (privileged, owner_uid);
         Arc::new(macos::MacOsPlatformOps)
     }
     #[cfg(target_os = "windows")]
     {
-        Arc::new(windows::WindowsPlatformOps)
+        let _ = owner_uid;
+        Arc::new(windows::WindowsPlatformOps::new(privileged))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
+        let _ = (privileged, owner_uid);
         Arc::new(UnsupportedPlatformOps)
     }
 }

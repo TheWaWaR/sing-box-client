@@ -1,7 +1,7 @@
 //! Shared async state, workspace operations, remote fetch, editor workflow,
 //! config checking, and daemon/instance connection management.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::net::IpAddr;
@@ -9,23 +9,27 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use sbx_core::{
-    AppSettings, CompileInput, CompileOptions, EntityId, Module, ModuleKind, Profile, Source,
-    SourceKind, SourceMap, TargetConfig, attribute_error, compile_profile,
+    AppSettings, CompileInput, CompileOptions, EntityId, Module, ModuleKind, PatchModule, Profile,
+    ProfileMode, Source, SourceKind, SourceMap, TargetConfig, attribute_error, compile_profile,
 };
 use sbx_daemon::{DaemonConfig, DaemonLaunchOptions, spawn_daemon};
 use sbx_import::{
-    ImporterRegistry, MAX_RAW_BYTES, build_snapshot, import_auto, import_passthrough_profile,
+    Importer, ImporterRegistry, MAX_RAW_BYTES, SingBoxJsonImporter, UriListImporter,
+    build_snapshot, import_auto, import_passthrough_profile,
 };
 use sbx_proto::sbxd::StartInstanceRequest;
 use sbx_proto::singbox::{
     VpnAuthFormResponse, VpnAuthResponseSubmission, VpnBrowserCookie, VpnBrowserHeader,
     VpnBrowserResult, vpn_auth_response_submission,
 };
-use sbx_rpc::{DaemonClient, InstanceClient, TargetClient, connect_target, default_socket_path};
+use sbx_rpc::{
+    DaemonClient, InstanceClient, TargetClient, connect_target, default_socket_path,
+    normalize_remote_target_url,
+};
 use sbx_schema::{check_tier3_deprecated, probe_sing_box_binary};
 use sbx_store::{StorePaths, WorkspaceStore, strip_jsonc_comments};
 use serde_json::{Value, json};
@@ -38,13 +42,20 @@ use crate::dto::{
 
 const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const CHECK_CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
-const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(3500);
+const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+const DAEMON_CONNECT_BACKOFF_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_REDIRECTS: usize = 5;
+const FORBIDDEN_EXECUTION_KEYS: &[&str] = &["executable_path", "extra_args", "wrapper_path"];
 
 #[cfg(unix)]
 const SING_BOX_EXE_NAME: &str = "sing-box";
 #[cfg(windows)]
 const SING_BOX_EXE_NAME: &str = "sing-box.exe";
+
+#[cfg(unix)]
+const SBXD_EXE_NAME: &str = "sbxd";
+#[cfg(windows)]
+const SBXD_EXE_NAME: &str = "sbxd.exe";
 
 #[derive(Debug)]
 pub(crate) enum DaemonClientError {
@@ -85,62 +96,117 @@ impl fmt::Display for InstanceClientError {
 struct EmbeddedDaemon {
     socket_path: PathBuf,
     shutdown_tx: Option<oneshot::Sender<()>>,
-    join_handle: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
-    runtime_handle: Option<tokio::runtime::Handle>,
+    done_rx: Option<std::sync::mpsc::Receiver<()>>,
+    thread_handle: Option<std::thread::JoinHandle<()>>,
+    finished: Arc<AtomicBool>,
 }
 
 impl EmbeddedDaemon {
     fn is_finished(&self) -> bool {
-        self.join_handle.as_ref().is_none_or(|h| h.is_finished())
+        self.finished.load(Ordering::SeqCst)
     }
 
-    async fn shutdown_async(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(mut handle) = self.join_handle.take() {
-            if tokio::time::timeout(EMBEDDED_SHUTDOWN_TIMEOUT, &mut handle)
-                .await
-                .is_err()
-            {
-                handle.abort();
-            }
-        }
+    async fn shutdown_async(self) {
+        let _ = tokio::task::spawn_blocking(move || self.shutdown_sync()).await;
     }
 
     fn shutdown_sync(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let Some(mut handle) = self.join_handle.take() else {
-            return;
+        // Wait synchronously on the dedicated daemon thread so `supervisor.shutdown()` always
+        // finishes stopping `sing-box` AND running `clear_managed_system_proxy()` without
+        // prematurely aborting cleanup tasks.
+        let completed = match self.done_rx.take() {
+            Some(rx) => rx.recv_timeout(EMBEDDED_SHUTDOWN_TIMEOUT).is_ok(),
+            None => true,
         };
-        let rt = tokio::runtime::Handle::try_current()
-            .ok()
-            .or_else(|| self.runtime_handle.take());
-        if let Some(rt) = rt {
-            rt.spawn(async move {
-                if tokio::time::timeout(EMBEDDED_SHUTDOWN_TIMEOUT, &mut handle)
-                    .await
-                    .is_err()
-                {
-                    handle.abort();
+        if completed {
+            if let Some(handle) = self.thread_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+async fn spawn_embedded_daemon(options: DaemonLaunchOptions) -> Result<EmbeddedDaemon, String> {
+    let socket_path = options.config.socket_path.clone();
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<oneshot::Sender<()>, String>>();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_for_thread = Arc::clone(&finished);
+
+    let thread_handle = std::thread::Builder::new()
+        .name("sbx-embedded-sbxd".to_owned())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!(
+                        "failed to build embedded sbxd runtime: {err}"
+                    )));
+                    finished_for_thread.store(true, Ordering::SeqCst);
+                    let _ = done_tx.send(());
+                    return;
+                }
+            };
+
+            rt.block_on(async move {
+                match spawn_daemon(options).await {
+                    Ok((shutdown_tx, join_handle)) => match ready_tx.send(Ok(shutdown_tx)) {
+                        Ok(()) => {
+                            let _ = join_handle.await;
+                        }
+                        Err(Ok(tx)) => {
+                            let _ = tx.send(());
+                            let _ = join_handle.await;
+                        }
+                        Err(Err(_)) => {}
+                    },
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!("{err:#}")));
+                    }
                 }
             });
-        } else {
-            handle.abort();
+
+            finished_for_thread.store(true, Ordering::SeqCst);
+            let _ = done_tx.send(());
+        })
+        .map_err(|e| format!("failed to spawn embedded sbxd thread: {e}"))?;
+
+    match ready_rx.await {
+        Ok(Ok(shutdown_tx)) => Ok(EmbeddedDaemon {
+            socket_path,
+            shutdown_tx: Some(shutdown_tx),
+            done_rx: Some(done_rx),
+            thread_handle: Some(thread_handle),
+            finished,
+        }),
+        Ok(Err(err)) => {
+            let _ = thread_handle.join();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = thread_handle.join();
+            Err("embedded sbxd thread exited before signaling readiness".to_owned())
         }
     }
 }
 
 pub(crate) struct ClientState {
     pub(crate) store: WorkspaceStore,
+    pub(crate) custom_config_dir: bool,
     pub(crate) custom_state_dir: bool,
     pub(crate) active_target: AsyncRwLock<Option<TargetClient>>,
-    embedded_daemon: AsyncMutex<Option<EmbeddedDaemon>>,
+    daemon_spawn_lock: AsyncMutex<()>,
+    embedded_daemon: Mutex<Option<EmbeddedDaemon>>,
     subscriptions: Mutex<Vec<tokio::task::AbortHandle>>,
     disposed: AtomicBool,
     target_generation: AtomicU64,
+    connect_request_seq: AtomicU64,
     target_notify: Notify,
 }
 
@@ -150,6 +216,7 @@ impl ClientState {
         state_dir: Option<String>,
     ) -> Result<Self, String> {
         let default_paths = StorePaths::default_user();
+        let custom_config_dir = config_dir.as_deref().is_some_and(|s| !s.trim().is_empty());
         let cfg = config_dir
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
@@ -167,14 +234,29 @@ impl ClientState {
 
         Ok(Self {
             store,
+            custom_config_dir,
             custom_state_dir,
             active_target: AsyncRwLock::new(None),
-            embedded_daemon: AsyncMutex::new(None),
+            daemon_spawn_lock: AsyncMutex::new(()),
+            embedded_daemon: Mutex::new(None),
             subscriptions: Mutex::new(Vec::new()),
             disposed: AtomicBool::new(false),
             target_generation: AtomicU64::new(0),
+            connect_request_seq: AtomicU64::new(0),
             target_notify: Notify::new(),
         })
+    }
+
+    pub(crate) fn is_isolated_workspace(&self) -> bool {
+        if std::env::var("SBX_FORCE_REAL_WORKSPACE").ok().as_deref() == Some("1") {
+            return false;
+        }
+        let tmp = std::env::temp_dir();
+        self.custom_config_dir
+            || self.custom_state_dir
+            || self.store.config_dir().starts_with(&tmp)
+            || self.store.state_dir().starts_with(&tmp)
+            || is_ephemeral_test_process()
     }
 
     pub(crate) fn is_disposed(&self) -> bool {
@@ -191,8 +273,29 @@ impl ClientState {
         next
     }
 
+    pub(crate) fn notify_target_waiters(&self) {
+        self.target_notify.notify_waiters();
+    }
+
     pub(crate) fn target_notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.target_notify.notified()
+    }
+
+    pub(crate) async fn is_remote_target(&self) -> bool {
+        matches!(
+            self.active_target.read().await.as_ref(),
+            Some(TargetClient::Remote { .. })
+        )
+    }
+
+    pub(crate) async fn has_cached_local_instance(&self) -> bool {
+        matches!(
+            self.active_target.read().await.as_ref(),
+            Some(TargetClient::Local {
+                instance: Some(_),
+                ..
+            })
+        )
     }
 
     pub(crate) fn register_subscription(&self, handle: tokio::task::AbortHandle) {
@@ -218,10 +321,15 @@ impl ClientState {
                 handle.abort();
             }
         }
-        if let Ok(mut guard) = self.embedded_daemon.try_lock() {
-            if let Some(daemon) = guard.take() {
-                daemon.shutdown_sync();
-            }
+        // Always block on `.lock()` (never `try_lock()`) so embedded daemon shutdown and
+        // `clear_managed_system_proxy()` cannot be skipped under lock contention.
+        let daemon = self
+            .embedded_daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(daemon) = daemon {
+            daemon.shutdown_sync();
         }
     }
 
@@ -249,6 +357,50 @@ impl ClientState {
 
     fn target_secrets_path(&self) -> PathBuf {
         self.secrets_dir().join("targets.json")
+    }
+
+    fn insecure_http_targets_path(&self) -> PathBuf {
+        self.secrets_dir().join("insecure_http_targets.json")
+    }
+
+    fn load_insecure_http_targets(&self) -> HashSet<String> {
+        let mut allowed = HashSet::new();
+        let path = self.insecure_http_targets_path();
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+            && let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(list) = serde_json::from_str::<Vec<String>>(&raw)
+        {
+            allowed.extend(list);
+        }
+        // Also inspect raw settings.json on disk for explicit `"allow_insecure_http": true`.
+        if let Ok(raw_settings) = std::fs::read_to_string(self.store.settings_path()) {
+            let stripped = strip_jsonc_comments(&raw_settings);
+            if let Ok(val) = serde_json::from_str::<Value>(&stripped) {
+                allowed.extend(extract_allow_insecure_http_target_ids(&val));
+            }
+        }
+        allowed
+    }
+
+    fn save_insecure_http_targets(&self, ids: &HashSet<String>) -> Result<(), String> {
+        let path = self.insecure_http_targets_path();
+        if ids.is_empty() {
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+            return Ok(());
+        }
+        let secrets_dir = ensure_private_subdir(self.store.state_dir(), &self.secrets_dir())?;
+        let mut sorted: Vec<&String> = ids.iter().collect();
+        sorted.sort();
+        let mut bytes = serde_json::to_vec_pretty(&sorted).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        write_private_file_atomic(&secrets_dir, &path, &bytes)
     }
 
     fn load_target_secrets(&self) -> Result<BTreeMap<String, String>, String> {
@@ -348,8 +500,11 @@ impl ClientState {
 
     pub(crate) fn save_settings_json(&self, settings_json: &str) -> Result<(), String> {
         let stripped = strip_jsonc_comments(settings_json);
-        let mut settings: AppSettings =
+        let raw_value: Value =
             serde_json::from_str(&stripped).map_err(|e| format!("invalid settings JSON: {e}"))?;
+        let explicit_insecure_ids = extract_allow_insecure_http_target_ids(&raw_value);
+        let mut settings: AppSettings =
+            serde_json::from_value(raw_value).map_err(|e| format!("invalid settings JSON: {e}"))?;
 
         for target in &settings.targets {
             if let TargetConfig::Local {
@@ -364,13 +519,17 @@ impl ClientState {
             }
         }
 
+        let previous_settings = self.store.load_settings().ok();
+        let prev_daemon_autostart = previous_settings
+            .as_ref()
+            .map(|s| s.daemon_autostart)
+            .unwrap_or(false);
+
         let mut stored_secrets = self.load_target_secrets()?;
+        let prev_insecure_ids = self.load_insecure_http_targets();
         // Preserve any legacy plaintext secrets from settings.json on first migration when
         // the caller sends an empty secret string for an existing remote target.
-        let legacy_secrets: HashMap<String, String> = self
-            .store
-            .load_settings()
-            .ok()
+        let legacy_secrets: HashMap<String, String> = previous_settings
             .map(|prev| {
                 prev.targets
                     .into_iter()
@@ -385,10 +544,35 @@ impl ClientState {
             .unwrap_or_default();
 
         let mut active_remote_ids = HashSet::new();
+        let mut next_insecure_ids = HashSet::new();
         for target in &mut settings.targets {
-            if let TargetConfig::Remote { id, secret, .. } = target {
+            if let TargetConfig::Remote {
+                id, url, secret, ..
+            } = target
+            {
                 let id_str = id.as_str().to_owned();
                 active_remote_ids.insert(id_str.clone());
+                let effective_secret = if !secret.is_empty() {
+                    secret.as_str()
+                } else if let Some(stored) = stored_secrets.get(&id_str) {
+                    stored.as_str()
+                } else if let Some(legacy) = legacy_secrets.get(&id_str) {
+                    legacy.as_str()
+                } else {
+                    ""
+                };
+
+                let opted_in_insecure = (explicit_insecure_ids.contains(&id_str)
+                    || prev_insecure_ids.contains(&id_str))
+                    && effective_secret.trim().is_empty();
+                let normalized_url =
+                    normalize_remote_target_url(url, effective_secret, opted_in_insecure)
+                        .map_err(|e| e.to_string())?;
+                *url = normalized_url;
+                if opted_in_insecure {
+                    next_insecure_ids.insert(id_str.clone());
+                }
+
                 if !secret.is_empty() {
                     stored_secrets.insert(id_str, std::mem::take(secret));
                 } else if !stored_secrets.contains_key(&id_str) {
@@ -400,7 +584,12 @@ impl ClientState {
         }
         stored_secrets.retain(|id, _| active_remote_ids.contains(id));
 
+        if settings.daemon_autostart != prev_daemon_autostart {
+            self.reconcile_daemon_autostart(settings.daemon_autostart)?;
+        }
+
         self.save_target_secrets(&stored_secrets)?;
+        self.save_insecure_http_targets(&next_insecure_ids)?;
         self.store
             .save_settings(&settings)
             .map_err(|e| e.to_string())
@@ -487,6 +676,7 @@ impl ClientState {
         let entity_id = parse_entity_id(id)?;
         let profile = import_passthrough_profile(entity_id, name.to_owned(), raw_json)
             .map_err(|e| e.to_string())?;
+        validate_profile_execution_safety(&profile)?;
         self.store
             .save_profile(&profile)
             .map_err(|e| e.to_string())?;
@@ -566,6 +756,7 @@ impl ClientState {
         let stripped = strip_jsonc_comments(profile_json);
         let profile: Profile =
             serde_json::from_str(&stripped).map_err(|e| format!("invalid profile JSON: {e}"))?;
+        validate_profile_execution_safety(&profile)?;
         self.store
             .save_profile(&profile)
             .map_err(|e| e.to_string())?;
@@ -586,16 +777,26 @@ impl ClientState {
             .flatten()
             .map(|prev| prev.canonical_json);
 
+        let stored_profile = self.store.get_profile(&eid).map_err(|e| e.to_string())?;
+        let disabled_sources = self
+            .store
+            .load_disabled_sources(&stored_profile)
+            .map_err(|e| e.to_string())?;
+
         let (profile, modules, snapshots) = self
             .store
             .load_compile_inputs(&eid)
             .map_err(|e| e.to_string())?;
+        validate_profile_execution_safety(&profile)?;
 
         let compiled = compile_profile(&CompileInput {
             profile: &profile,
             modules: &modules,
             snapshots: &snapshots,
-            options: CompileOptions::default(),
+            options: CompileOptions {
+                disabled_sources,
+                ..CompileOptions::default()
+            },
         })
         .map_err(|e| e.to_string())?;
 
@@ -604,27 +805,97 @@ impl ClientState {
             .save_compiled(&compiled)
             .map_err(|e| e.to_string())?;
 
-        let source_map_json =
-            serde_json::to_string(&compiled.source_map).map_err(|e| e.to_string())?;
-        let diagnostics_json =
-            serde_json::to_string(&compiled.diagnostics).map_err(|e| e.to_string())?;
-        let system_proxy_intent_json = compiled
-            .system_proxy_intent
-            .as_ref()
-            .map(|intent| serde_json::to_string(intent).map_err(|e| e.to_string()))
-            .transpose()?;
+        compiled_to_js(compiled, previous_json, compiled_path.display().to_string())
+    }
 
-        Ok(CompileResultJs {
-            profile_id: compiled.profile_id.as_str().to_owned(),
-            canonical_json: compiled.canonical_json,
-            previous_json,
-            sha256: compiled.sha256,
-            source_map_json,
-            diagnostics_json,
-            system_proxy_intent_json,
-            has_tun: compiled.has_tun,
-            compiled_path: compiled_path.display().to_string(),
+    /// Compiles an in-memory `Profile` JSON/JSONC draft against workspace Modules and enabled
+    /// Source snapshots without writing `profiles/<id>.json` or `compiled/<id>.*` to disk.
+    pub(crate) fn compile_profile_draft_json(
+        &self,
+        profile_json: &str,
+    ) -> Result<CompileResultJs, String> {
+        let stripped = strip_jsonc_comments(profile_json);
+        let mut profile: Profile = serde_json::from_str(&stripped)
+            .map_err(|e| format!("invalid profile draft JSON: {e}"))?;
+        validate_profile_execution_safety(&profile)?;
+
+        let previous_json = self
+            .store
+            .load_compiled(&profile.id)
+            .ok()
+            .flatten()
+            .map(|prev| prev.canonical_json);
+
+        let mut modules = BTreeMap::new();
+        let mut snapshots = BTreeMap::new();
+        let mut disabled_sources = BTreeSet::new();
+
+        match &mut profile.mode {
+            ProfileMode::Composed {
+                sources,
+                modules: module_refs,
+                ..
+            } => {
+                for mref in module_refs.iter() {
+                    if !modules.contains_key(mref) {
+                        let module = self
+                            .store
+                            .get_module(mref.kind, &mref.id)
+                            .map_err(|e| e.to_string())?;
+                        modules.insert(mref.clone(), module);
+                    }
+                }
+                let mut enabled_sources = Vec::with_capacity(sources.len());
+                let mut seen_sources = BTreeSet::new();
+                for source_id in sources.iter() {
+                    let source = self
+                        .store
+                        .get_source(source_id)
+                        .map_err(|e| e.to_string())?;
+                    if !source.enabled {
+                        disabled_sources.insert(source_id.clone());
+                        continue;
+                    }
+                    enabled_sources.push(source_id.clone());
+                    if seen_sources.insert(source_id.clone()) {
+                        if let Some(snapshot) = self
+                            .store
+                            .get_snapshot(source_id)
+                            .map_err(|e| e.to_string())?
+                        {
+                            snapshots.insert(source_id.clone(), snapshot);
+                        }
+                    }
+                }
+                *sources = enabled_sources;
+            }
+            ProfileMode::Passthrough {
+                overlay_modules, ..
+            } => {
+                for mref in overlay_modules.iter() {
+                    if !modules.contains_key(mref) {
+                        let module = self
+                            .store
+                            .get_module(mref.kind, &mref.id)
+                            .map_err(|e| e.to_string())?;
+                        modules.insert(mref.clone(), module);
+                    }
+                }
+            }
+        }
+
+        let compiled = compile_profile(&CompileInput {
+            profile: &profile,
+            modules: &modules,
+            snapshots: &snapshots,
+            options: CompileOptions {
+                disabled_sources,
+                ..CompileOptions::default()
+            },
         })
+        .map_err(|e| e.to_string())?;
+
+        compiled_to_js(compiled, previous_json, String::new())
     }
 
     pub(crate) fn attribute_error_json(
@@ -724,7 +995,7 @@ impl ClientState {
         let raw = String::from_utf8(body)
             .map_err(|e| format!("remote source payload is not valid UTF-8: {e}"))?;
 
-        let (format, imported) = import_auto_with_format(&raw)?;
+        let (format, imported) = import_remote_source_payload(&source.kind, &raw)?;
         let warnings = imported.warnings.clone();
         let outbounds_count = imported.outbounds.len() as u32;
         let endpoints_count = imported.endpoints.len() as u32;
@@ -757,6 +1028,7 @@ impl ClientState {
 
         let editor_cmd = resolve_editor_command()?;
         let (program, args) = split_command_line(&editor_cmd)?;
+        validate_editor_command_for_session(&program, &args, &EditorSessionContext::detect())?;
 
         let runtime_dir = self.ensure_private_runtime_dir()?;
         let dir_prefix = format!("sbx-edit-{}-{}-", k.dir_name(), eid.as_str());
@@ -972,6 +1244,8 @@ impl ClientState {
             .arg("check")
             .arg("-c")
             .arg(&temp_path)
+            .arg("-D")
+            .arg(&runtime_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1073,13 +1347,35 @@ impl ClientState {
         candidates
     }
 
-    pub(crate) async fn ensure_local_daemon(&self) -> Result<TargetStatusJs, String> {
+    pub(crate) async fn ensure_local_daemon(
+        &self,
+        requested_target_id: Option<&str>,
+    ) -> Result<TargetStatusJs, String> {
         if self.is_disposed() {
             return Err("client has been disposed".to_owned());
         }
+        let req_seq = self.connect_request_seq.fetch_add(1, Ordering::SeqCst) + 1;
 
         let settings = self.store.load_settings().map_err(|e| e.to_string())?;
-        let local_target = select_local_target(&settings, self.default_local_socket_path());
+        let default_user_socket = self.default_local_socket_path();
+        let local_target = match requested_target_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_id) => {
+                let eid = parse_entity_id(raw_id)?;
+                match settings.targets.iter().find(|t| t.id() == &eid) {
+                    Some(t @ TargetConfig::Local { .. }) => t.clone(),
+                    Some(TargetConfig::Remote { .. }) => {
+                        return Err(format!(
+                            "target `{eid}` is a remote target; use connectTarget instead"
+                        ));
+                    }
+                    None => {
+                        return Err(format!("target `{eid}` not found in settings"));
+                    }
+                }
+            }
+            None => select_local_target(&settings, default_user_socket.clone()),
+        };
+
         let (target_id, target_name, socket_path) = match &local_target {
             TargetConfig::Local {
                 id,
@@ -1088,19 +1384,30 @@ impl ClientState {
             } => {
                 let path = match socket_path.as_deref().map(str::trim) {
                     Some(raw) if !raw.is_empty() => validate_local_socket_path(raw)?,
-                    _ => self.default_local_socket_path(),
+                    _ => default_user_socket.clone(),
                 };
                 (id.as_str().to_owned(), name.clone(), path)
             }
             TargetConfig::Remote { .. } => unreachable!(),
         };
 
+        let is_default_user_socket = socket_path == default_user_socket
+            || (!self.custom_state_dir && socket_path == default_socket_path());
+
+        let _spawn_guard = self.daemon_spawn_lock.lock().await;
+        if self.is_disposed() {
+            return Err("client has been disposed".to_owned());
+        }
+
         // First try connecting to an existing daemon at socket_path.
         // Fail closed immediately on PermissionDenied (never fall through to spawn).
         match DaemonClient::connect_socket(&socket_path).await {
             Ok(mut daemon) => {
                 let prev_to_shutdown = {
-                    let mut embedded_guard = self.embedded_daemon.lock().await;
+                    let mut embedded_guard = self
+                        .embedded_daemon
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     match embedded_guard.as_ref() {
                         Some(existing)
                             if existing.socket_path != socket_path || existing.is_finished() =>
@@ -1116,8 +1423,11 @@ impl ClientState {
 
                 let instance = daemon.connect_instance().await.ok();
                 let instance_available = instance.is_some();
-                *self.active_target.write().await = Some(TargetClient::Local { daemon, instance });
-                self.bump_target_generation();
+                self.install_active_target_if_current(
+                    req_seq,
+                    TargetClient::Local { daemon, instance },
+                )
+                .await?;
 
                 return Ok(TargetStatusJs {
                     target_id,
@@ -1137,35 +1447,148 @@ impl ClientState {
                     socket_path.display()
                 ));
             }
+            Err(connect_err) if !is_default_user_socket => {
+                // NEVER auto-spawn an unprivileged user-mode daemon onto a custom or privileged
+                // system socket (e.g. `/run/sbxd/sbxd.sock`).
+                return Err(format!(
+                    "local daemon is not reachable at custom socket `{}` ({connect_err}); \
+                     auto-starting user-mode sbxd is only permitted on the default user socket `{}`",
+                    socket_path.display(),
+                    default_user_socket.display()
+                ));
+            }
             Err(_) => {}
         }
 
-        // Otherwise spawn an embedded user-mode sbxd in background.
-        let mut embedded_guard = self.embedded_daemon.lock().await;
-        if self.is_disposed() {
-            return Err("client has been disposed".to_owned());
+        if socket_path.parent() == Some(self.store.runtime_dir().as_path()) {
+            let _ = self.ensure_private_runtime_dir()?;
         }
 
-        let need_spawn = match embedded_guard.as_ref() {
-            Some(existing) => existing.socket_path != socket_path || existing.is_finished(),
-            None => true,
+        let validated_bin = settings
+            .sing_box_binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| validate_sing_box_binary_candidate(Path::new(raw), true));
+
+        // For real non-ephemeral user workspaces, prefer spawning a detached standalone `sbxd run`
+        // OS process so exiting one UI client leaves `sbxd`, `sing-box`, and system proxy intact
+        // (ADR-0002 & R-1). Isolated test workspaces use `EmbeddedDaemon` so tests leave zero
+        // orphan background processes.
+        if !self.is_isolated_workspace()
+            && let Some(sbxd_bin) = discover_sbxd_binary()
+        {
+            match spawn_detached_sbxd_process(
+                &sbxd_bin,
+                &socket_path,
+                self.store.state_dir(),
+                &self.store.bins_dir(),
+                validated_bin.as_deref(),
+            ) {
+                Ok(mut child) => {
+                    match connect_socket_with_backoff(
+                        &socket_path,
+                        DAEMON_CONNECT_BACKOFF_TIMEOUT,
+                        Some(&mut child),
+                    )
+                    .await
+                    {
+                        Ok(mut daemon) => {
+                            let instance = daemon.connect_instance().await.ok();
+                            let instance_available = instance.is_some();
+                            self.install_active_target_if_current(
+                                req_seq,
+                                TargetClient::Local { daemon, instance },
+                            )
+                            .await?;
+                            return Ok(TargetStatusJs {
+                                target_id,
+                                target_name,
+                                target_kind: "local".to_owned(),
+                                connected: true,
+                                daemon_available: true,
+                                instance_available,
+                                socket_path: Some(socket_path.display().to_string()),
+                                remote_url: None,
+                                detail: Some("started detached user-mode sbxd".to_owned()),
+                            });
+                        }
+                        Err(err) if err.contains("permission denied") => return Err(err),
+                        Err(_) => {
+                            // If `child` exited because a concurrent `sbxd` won the bind race,
+                            // probe the socket without the exited child handle before falling back.
+                            if let Ok(mut daemon) = connect_socket_with_backoff(
+                                &socket_path,
+                                Duration::from_millis(750),
+                                None,
+                            )
+                            .await
+                            {
+                                let instance = daemon.connect_instance().await.ok();
+                                let instance_available = instance.is_some();
+                                self.install_active_target_if_current(
+                                    req_seq,
+                                    TargetClient::Local { daemon, instance },
+                                )
+                                .await?;
+                                return Ok(TargetStatusJs {
+                                    target_id,
+                                    target_name,
+                                    target_kind: "local".to_owned(),
+                                    connected: true,
+                                    daemon_available: true,
+                                    instance_available,
+                                    socket_path: Some(socket_path.display().to_string()),
+                                    remote_url: None,
+                                    detail: Some(
+                                        "attached to concurrent local daemon after bind race"
+                                            .to_owned(),
+                                    ),
+                                });
+                            }
+                            // Otherwise fall through to embedded daemon fallback.
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Fall through to embedded daemon fallback.
+                }
+            }
+        }
+
+        // Embedded fallback (used in isolated test workspaces or when standalone `sbxd` binary is absent).
+        let prev_embedded = {
+            let mut guard = self
+                .embedded_daemon
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(existing)
+                    if existing.socket_path != socket_path || existing.is_finished() =>
+                {
+                    guard.take()
+                }
+                _ => None,
+            }
+        };
+        if let Some(prev) = prev_embedded {
+            prev.shutdown_async().await;
+        }
+
+        let need_spawn = {
+            let guard = self
+                .embedded_daemon
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(existing) => existing.socket_path != socket_path || existing.is_finished(),
+                None => true,
+            }
         };
 
+        let mut detail = "started embedded user-mode sbxd";
+        let mut pending_spawn_err: Option<String> = None;
         if need_spawn {
-            if let Some(prev) = embedded_guard.take() {
-                prev.shutdown_async().await;
-            }
-            if socket_path.parent() == Some(self.store.runtime_dir().as_path()) {
-                let _ = self.ensure_private_runtime_dir()?;
-            }
-
-            let validated_bin = settings
-                .sing_box_binary_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|raw| validate_sing_box_binary_candidate(Path::new(raw), true));
-
             let extra_bins = validated_bin.clone().into_iter().collect();
             let options = DaemonLaunchOptions {
                 config: DaemonConfig {
@@ -1179,43 +1602,69 @@ impl ClientState {
                 initial_sing_box: validated_bin,
             };
 
-            let (shutdown_tx, handle) = spawn_daemon(options)
-                .await
-                .map_err(|e| format!("failed to spawn embedded user-mode sbxd: {e}"))?;
-            let spawned = EmbeddedDaemon {
-                socket_path: socket_path.clone(),
-                shutdown_tx: Some(shutdown_tx),
-                join_handle: Some(handle),
-                runtime_handle: tokio::runtime::Handle::try_current().ok(),
-            };
-
-            if self.is_disposed() {
-                drop(embedded_guard);
-                spawned.shutdown_async().await;
-                return Err("client was disposed during embedded daemon startup".to_owned());
+            match spawn_embedded_daemon(options).await {
+                Ok(spawned) => {
+                    if self.is_disposed() {
+                        spawned.shutdown_async().await;
+                        return Err("client was disposed during embedded daemon startup".to_owned());
+                    }
+                    let mut guard = self
+                        .embedded_daemon
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(spawned);
+                }
+                Err(spawn_err) => {
+                    // Concurrent cold-start race (R-8): another client may have bound `socket_path`
+                    // first (causing `bind_unix_listener` to refuse overwriting the active socket
+                    // and drop `ready_tx`). Probe `socket_path` with backoff below before failing.
+                    detail = "attached to concurrent local daemon after bind race";
+                    pending_spawn_err = Some(spawn_err);
+                }
             }
-
-            *embedded_guard = Some(spawned);
         }
-        drop(embedded_guard);
 
-        // Close the race window where `shutdown()` set `disposed` while `embedded_guard` was held.
+        // Close the race window where `shutdown()` set `disposed` while storing `embedded_daemon`.
         if self.is_disposed() {
-            let orphaned = self.embedded_daemon.lock().await.take();
+            let orphaned = self
+                .embedded_daemon
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             if let Some(daemon) = orphaned {
                 daemon.shutdown_async().await;
             }
             return Err("client was disposed during embedded daemon startup".to_owned());
         }
 
-        let mut daemon = DaemonClient::connect_socket(&socket_path)
-            .await
-            .map_err(|e| format!("failed to connect to embedded sbxd: {e}"))?;
+        let mut daemon = match connect_socket_with_backoff(
+            &socket_path,
+            Duration::from_secs(3),
+            None,
+        )
+        .await
+        {
+            Ok(client) => client,
+            Err(connect_err) => {
+                if connect_err.contains("permission denied") {
+                    return Err(connect_err);
+                }
+                if let Some(spawn_err) = pending_spawn_err {
+                    return Err(format!(
+                        "failed to spawn embedded user-mode sbxd: {spawn_err} ({connect_err})"
+                    ));
+                }
+                return Err(connect_err);
+            }
+        };
         let instance = daemon.connect_instance().await.ok();
         let instance_available = instance.is_some();
 
-        *self.active_target.write().await = Some(TargetClient::Local { daemon, instance });
-        self.bump_target_generation();
+        self.install_active_target_if_current(
+            req_seq,
+            TargetClient::Local { daemon, instance },
+        )
+        .await?;
 
         Ok(TargetStatusJs {
             target_id,
@@ -1226,14 +1675,37 @@ impl ClientState {
             instance_available,
             socket_path: Some(socket_path.display().to_string()),
             remote_url: None,
-            detail: Some("started embedded user-mode sbxd".to_owned()),
+            detail: Some(detail.to_owned()),
         })
     }
 
+    async fn install_active_target_if_current(
+        &self,
+        req_seq: u64,
+        client: TargetClient,
+    ) -> Result<(), String> {
+        let mut guard = self.active_target.write().await;
+        if self.connect_request_seq.load(Ordering::SeqCst) != req_seq {
+            return Err("target connection superseded by a newer target switch".to_owned());
+        }
+        *guard = Some(client);
+        self.bump_target_generation();
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn resolve_target_for_connect(
         &self,
         target_id: &str,
     ) -> Result<TargetConfig, String> {
+        let (target, _) = self.resolve_target_with_security_policy(target_id)?;
+        Ok(target)
+    }
+
+    fn resolve_target_with_security_policy(
+        &self,
+        target_id: &str,
+    ) -> Result<(TargetConfig, bool), String> {
         let eid = parse_entity_id(target_id)?;
         let settings = self.store.load_settings().map_err(|e| e.to_string())?;
         let mut target = settings
@@ -1242,6 +1714,7 @@ impl ClientState {
             .find(|t| t.id() == &eid)
             .ok_or_else(|| format!("target `{eid}` not found in settings"))?;
 
+        let mut allow_insecure_http = false;
         match &mut target {
             TargetConfig::Local { socket_path, .. } => {
                 if let Some(raw) = socket_path.as_deref().map(str::trim)
@@ -1253,7 +1726,9 @@ impl ClientState {
                     *socket_path = Some(self.default_local_socket_path().display().to_string());
                 }
             }
-            TargetConfig::Remote { id, secret, .. } => {
+            TargetConfig::Remote {
+                id, url, secret, ..
+            } => {
                 // Hydrate secret from 0o600 state_dir/secrets/targets.json, falling back to any
                 // legacy secret stored directly in settings.json.
                 let stored_secrets = self.load_target_secrets()?;
@@ -1262,22 +1737,38 @@ impl ClientState {
                 {
                     *secret = stored.clone();
                 }
+                let insecure_ids = self.load_insecure_http_targets();
+                allow_insecure_http =
+                    insecure_ids.contains(id.as_str()) && secret.trim().is_empty();
+                let normalized =
+                    normalize_remote_target_url(url, secret, allow_insecure_http)
+                        .map_err(|e| e.to_string())?;
+                *url = normalized;
             }
         }
 
-        Ok(target)
+        Ok((target, allow_insecure_http))
     }
 
     pub(crate) async fn connect_target_by_id(
         &self,
         target_id: &str,
     ) -> Result<TargetStatusJs, String> {
-        let target = self.resolve_target_for_connect(target_id)?;
-        let client = connect_target(&target).await.map_err(|e| e.to_string())?;
+        let req_seq = self.connect_request_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let (target, allow_insecure_http) = self.resolve_target_with_security_policy(target_id)?;
+        let client = match &target {
+            TargetConfig::Remote { url, secret, .. } if allow_insecure_http => {
+                let instance = InstanceClient::connect_with_options(url, secret, true)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                TargetClient::Remote { instance }
+            }
+            _ => connect_target(&target).await.map_err(|e| e.to_string())?,
+        };
         let status = target_status_from(&target, &client, self.default_local_socket_path());
 
-        *self.active_target.write().await = Some(client);
-        self.bump_target_generation();
+        self.install_active_target_if_current(req_seq, client)
+            .await?;
         Ok(status)
     }
 
@@ -1381,11 +1872,11 @@ impl ClientState {
     pub(crate) async fn start_or_reload_profile(
         &self,
         profile_id: &str,
-        enable_system_proxy: bool,
+        system_proxy_override: Option<bool>,
         reload: bool,
     ) -> Result<ActionResultJs, String> {
         let compiled = self.compile_profile_by_id(profile_id)?;
-        let req = build_start_instance_request(compiled, enable_system_proxy)?;
+        let req = build_start_instance_request(compiled, system_proxy_override)?;
 
         let mut daemon = self.daemon_client().await?;
         let resp = if reload {
@@ -1429,25 +1920,164 @@ impl ClientState {
             state_json,
         })
     }
+
+    fn reconcile_daemon_autostart(&self, enabled: bool) -> Result<(), String> {
+        if self.is_isolated_workspace() {
+            let isolated_root =
+                ensure_private_subdir(self.store.state_dir(), &self.store.state_dir().join("autostart"))?;
+            let bin = discover_sbxd_binary().unwrap_or_else(|| self.store.bins_dir().join(SBXD_EXE_NAME));
+            return reconcile_daemon_autostart_files(&isolated_root, enabled, Some(&bin));
+        }
+
+        let sbxd_bin = if enabled {
+            Some(discover_sbxd_binary().ok_or_else(|| {
+                "cannot enable daemon autostart: `sbxd` binary was not found (set `SBXD_BIN` or install `sbxd` in PATH)"
+                    .to_owned()
+            })?)
+        } else {
+            discover_sbxd_binary()
+        };
+
+        reconcile_host_daemon_autostart(enabled, sbxd_bin.as_deref())
+    }
+}
+
+fn compiled_to_js(
+    compiled: sbx_core::CompiledConfig,
+    previous_json: Option<String>,
+    compiled_path: String,
+) -> Result<CompileResultJs, String> {
+    let source_map_json =
+        serde_json::to_string(&compiled.source_map).map_err(|e| e.to_string())?;
+    let diagnostics_json =
+        serde_json::to_string(&compiled.diagnostics).map_err(|e| e.to_string())?;
+    let system_proxy_intent_json = compiled
+        .system_proxy_intent
+        .as_ref()
+        .map(|intent| serde_json::to_string(intent).map_err(|e| e.to_string()))
+        .transpose()?;
+
+    Ok(CompileResultJs {
+        profile_id: compiled.profile_id.as_str().to_owned(),
+        canonical_json: compiled.canonical_json,
+        previous_json,
+        sha256: compiled.sha256,
+        source_map_json,
+        diagnostics_json,
+        system_proxy_intent_json,
+        has_tun: compiled.has_tun,
+        compiled_path,
+    })
+}
+
+fn extract_local_proxy_endpoint_from_compiled(canonical_json: &str) -> Option<(String, u16)> {
+    let doc: Value = serde_json::from_str(canonical_json).ok()?;
+    let inbounds = doc.get("inbounds")?.as_array()?;
+    for preferred_type in ["mixed", "http", "socks"] {
+        for inbound in inbounds {
+            if inbound.get("type").and_then(Value::as_str) != Some(preferred_type) {
+                continue;
+            }
+            let Some(port_u64) = inbound.get("listen_port").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Ok(port) = u16::try_from(port_u64) else {
+                continue;
+            };
+            if port == 0 {
+                continue;
+            }
+            let raw_listen = inbound
+                .get("listen")
+                .and_then(Value::as_str)
+                .unwrap_or("127.0.0.1")
+                .trim();
+            let stripped = raw_listen
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(raw_listen);
+            let resolved_host = if stripped.is_empty() || stripped == "0.0.0.0" || stripped == "::" {
+                Some("127.0.0.1".to_owned())
+            } else if stripped == "::1" {
+                Some("::1".to_owned())
+            } else if stripped.eq_ignore_ascii_case("localhost") {
+                Some("localhost".to_owned())
+            } else if stripped
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+            {
+                Some(stripped.to_owned())
+            } else {
+                None
+            };
+            if let Some(host) = resolved_host {
+                return Some((host, port));
+            }
+        }
+    }
+    None
 }
 
 fn build_start_instance_request(
     compiled: CompileResultJs,
-    enable_system_proxy: bool,
+    system_proxy_override: Option<bool>,
 ) -> Result<StartInstanceRequest, String> {
     let intent: Option<sbx_core::SystemProxyIntent> = compiled
         .system_proxy_intent_json
         .as_deref()
         .map(|raw| serde_json::from_str(raw).map_err(|e| e.to_string()))
         .transpose()?;
-    let effective_enable = enable_system_proxy || intent.as_ref().is_some_and(|i| i.enabled);
-    let (host, port, bypass_domains) = if effective_enable {
-        match intent {
-            Some(intent) => (intent.host, u32::from(intent.port), intent.bypass_domains),
-            None => ("127.0.0.1".to_owned(), 7890, Vec::new()),
+    let valid_intent = intent
+        .as_ref()
+        .filter(|i| i.port > 0 && !i.host.trim().is_empty());
+    let fallback_inbound = extract_local_proxy_endpoint_from_compiled(&compiled.canonical_json);
+
+    let (effective_enable, host, port, bypass_domains) = match system_proxy_override {
+        None => {
+            // Starting or switching Profiles: decided SOLELY by the target Profile's
+            // `SystemProxyIntent` (never inheriting `true` or defaulting to dead 127.0.0.1:7890).
+            if let Some(i) = valid_intent
+                && i.enabled
+            {
+                (
+                    true,
+                    i.host.clone(),
+                    u32::from(i.port),
+                    i.bypass_domains.clone(),
+                )
+            } else {
+                (false, String::new(), 0, Vec::new())
+            }
         }
-    } else {
-        (String::new(), 0, Vec::new())
+        Some(false) => {
+            // Same-Profile reload while user manually turned system proxy off: honor disable.
+            (false, String::new(), 0, Vec::new())
+        }
+        Some(true) => {
+            // Same-Profile reload while system proxy is enabled: keep enabled ONLY if the compiled
+            // config actually exposes a SystemProxyIntent or a local HTTP/mixed/SOCKS proxy inbound.
+            if let Some(i) = valid_intent {
+                (
+                    true,
+                    i.host.clone(),
+                    u32::from(i.port),
+                    i.bypass_domains.clone(),
+                )
+            } else if let Some((fb_host, fb_port)) = fallback_inbound {
+                (
+                    true,
+                    fb_host,
+                    u32::from(fb_port),
+                    vec![
+                        "localhost".to_owned(),
+                        "127.0.0.1".to_owned(),
+                        "::1".to_owned(),
+                    ],
+                )
+            } else {
+                (false, String::new(), 0, Vec::new())
+            }
+        }
     };
 
     Ok(StartInstanceRequest {
@@ -2041,6 +2671,804 @@ fn resolve_editor_command_with(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct EditorSessionContext {
+    tui_mode: bool,
+    has_graphical_session: bool,
+    stdio_is_tty: bool,
+}
+
+impl EditorSessionContext {
+    fn detect() -> Self {
+        let env_tui = std::env::var("SBX_TUI_MODE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let args: Vec<String> = std::env::args().collect();
+        let arg_tui = args.windows(2).any(|w| w[0] == "--target" && w[1] == "tui")
+            || args.iter().any(|a| a == "--target=tui");
+
+        #[cfg(target_os = "windows")]
+        let has_graphical_session =
+            std::env::var("SBX_NO_GUI").ok().as_deref() != Some("1");
+
+        #[cfg(target_os = "macos")]
+        let has_graphical_session = std::env::var("SBX_NO_GUI").ok().as_deref() != Some("1")
+            && (std::env::var_os("SSH_CONNECTION").is_none()
+                || std::env::var("DISPLAY").ok().is_some_and(|s| !s.trim().is_empty()));
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let has_graphical_session = std::env::var("DISPLAY")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+            || std::env::var("WAYLAND_DISPLAY")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty());
+
+        Self {
+            tui_mode: env_tui || arg_tui,
+            has_graphical_session,
+            stdio_is_tty: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        }
+    }
+}
+
+fn is_terminal_editor_command(program: &str, args: &[String]) -> bool {
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program);
+    let normalized = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base)
+        .to_ascii_lowercase();
+
+    match normalized.as_str() {
+        "vi" | "vim" | "nvim" | "view" | "rvim" | "rview" | "nano" | "rnano" | "hx"
+        | "helix" | "micro" | "kak" | "ne" | "joe" | "jed" | "mcedit" | "ed" | "ex" => true,
+        "emacs" | "emacsclient" => args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-nw" | "--no-window-system" | "-t" | "--tty"
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn validate_editor_command_for_session(
+    program: &str,
+    args: &[String],
+    ctx: &EditorSessionContext,
+) -> Result<(), String> {
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let is_emacs_without_gui =
+        matches!(base.as_str(), "emacs" | "emacsclient") && !ctx.has_graphical_session;
+
+    if is_terminal_editor_command(program, args) || is_emacs_without_gui {
+        if ctx.tui_mode || !ctx.has_graphical_session || !ctx.stdio_is_tty {
+            return Err(format!(
+                "refusing to launch terminal editor `{program}` because it would clobber or hang the host TTY; \
+                 configure a graphical editor in `$VISUAL` (for example `code --wait`) or use the built-in Raw JSONC editor"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_allow_insecure_http_target_ids(raw_settings: &Value) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let Some(targets) = raw_settings.get("targets").and_then(Value::as_array) else {
+        return ids;
+    };
+    for item in targets {
+        if item.get("kind").and_then(Value::as_str) == Some("remote")
+            && item.get("allow_insecure_http").and_then(Value::as_bool) == Some(true)
+            && let Some(id) = item.get("id").and_then(Value::as_str)
+            && !id.trim().is_empty()
+        {
+            ids.insert(id.trim().to_owned());
+        }
+    }
+    ids
+}
+
+fn is_forbidden_outbound_object(val: &Value) -> bool {
+    val.as_object()
+        .and_then(|map| {
+            map.iter()
+                .find_map(|(k, v)| k.eq_ignore_ascii_case("type").then(|| v.as_str()).flatten())
+        })
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("tor"))
+}
+
+fn find_forbidden_outbound_in_root(root: &Value, base_ptr: &str) -> Option<String> {
+    let obj = root.as_object()?;
+    for (k, v) in obj {
+        if k.eq_ignore_ascii_case("outbounds")
+            && let Some(arr) = v.as_array()
+        {
+            let escaped = k.replace('~', "~0").replace('/', "~1");
+            for (idx, item) in arr.iter().enumerate() {
+                if is_forbidden_outbound_object(item) {
+                    return Some(format!("{base_ptr}/{escaped}/{idx}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_forbidden_execution_field(val: &Value, pointer: &str) -> Option<(String, String)> {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let next_ptr = format!("{pointer}/{}", k.replace('~', "~0").replace('/', "~1"));
+                let lower = k.to_ascii_lowercase();
+                if FORBIDDEN_EXECUTION_KEYS.contains(&lower.as_str()) {
+                    return Some((k.clone(), next_ptr));
+                }
+                if let Some(found) = find_forbidden_execution_field(v, &next_ptr) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                let next_ptr = format!("{pointer}/{idx}");
+                if let Some(found) = find_forbidden_execution_field(item, &next_ptr) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn validate_patch_execution_safety(patch: &PatchModule) -> Result<(), String> {
+    if let Some(merge) = &patch.merge {
+        if let Some((key, ptr)) = find_forbidden_execution_field(merge, "/inline_patch/merge") {
+            return Err(format!(
+                "profile contains forbidden external execution field `{key}` at `{ptr}`"
+            ));
+        }
+        if let Some(ptr) = find_forbidden_outbound_in_root(merge, "/inline_patch/merge") {
+            return Err(format!(
+                "profile contains forbidden `tor` outbound process execution at `{ptr}`"
+            ));
+        }
+    }
+    for (idx, op) in patch.array_ops.iter().enumerate() {
+        let ptr_trimmed = op.pointer.trim();
+        let targets_outbounds = ptr_trimmed.eq_ignore_ascii_case("/outbounds")
+            || ptr_trimmed
+                .get(.."/outbounds/".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/outbounds/"));
+        for (item_idx, item) in op.items.iter().enumerate() {
+            let base = format!("/inline_patch/array_ops/{idx}/items/{item_idx}");
+            if let Some((key, ptr)) = find_forbidden_execution_field(item, &base) {
+                return Err(format!(
+                    "profile contains forbidden external execution field `{key}` at `{ptr}`"
+                ));
+            }
+            if targets_outbounds && is_forbidden_outbound_object(item) {
+                return Err(format!(
+                    "profile contains forbidden `tor` outbound process execution at `{base}`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_profile_execution_safety(profile: &Profile) -> Result<(), String> {
+    match &profile.mode {
+        ProfileMode::Passthrough { config, .. } => {
+            if let Some((key, ptr)) = find_forbidden_execution_field(config, "") {
+                return Err(format!(
+                    "passthrough profile `{}` contains forbidden external execution field `{key}` at `{ptr}`",
+                    profile.id
+                ));
+            }
+            if let Some(ptr) = find_forbidden_outbound_in_root(config, "") {
+                return Err(format!(
+                    "passthrough profile `{}` contains forbidden `tor` outbound process execution at `{ptr}`",
+                    profile.id
+                ));
+            }
+            Ok(())
+        }
+        ProfileMode::Composed {
+            inline_patch: Some(patch),
+            ..
+        } => validate_patch_execution_safety(patch),
+        ProfileMode::Composed {
+            inline_patch: None, ..
+        } => Ok(()),
+    }
+}
+
+fn import_remote_source_payload(
+    kind: &SourceKind,
+    raw: &str,
+) -> Result<(String, sbx_import::ImportedNodes), String> {
+    let (format, imported) = match kind {
+        SourceKind::RemoteUriList { .. } => {
+            // S-3: Force UriListImporter ONLY so a RemoteUriList endpoint can never inject
+            // native sing-box JSON execution/path fields via SingBoxJsonImporter.
+            let importer = UriListImporter;
+            let nodes = importer.import_nodes(raw).map_err(|e| e.to_string())?;
+            (importer.id().to_owned(), nodes)
+        }
+        SourceKind::RemoteJson { .. } => {
+            let importer = SingBoxJsonImporter;
+            let nodes = importer.import_nodes(raw).map_err(|e| e.to_string())?;
+            (importer.id().to_owned(), nodes)
+        }
+        SourceKind::Manual => {
+            return Err("manual source has no remote payload format".to_owned());
+        }
+    };
+
+    // C-3: Refuse empty imports (e.g. HTTP 200 HTML expiry/billing notice) so a valid cached
+    // snapshot on disk is never clobbered by a soft error page.
+    if imported.outbounds.is_empty() && imported.endpoints.is_empty() {
+        return Err(
+            "remote source returned 0 valid proxy outbounds or endpoints; refusing to overwrite cached snapshot"
+                .to_owned(),
+        );
+    }
+
+    for (idx, ob) in imported.outbounds.iter().enumerate() {
+        let base_ptr = format!("/outbounds/{idx}");
+        if is_forbidden_outbound_object(ob) {
+            return Err(format!(
+                "remote source outbound contains forbidden `tor` outbound process execution at `{base_ptr}`"
+            ));
+        }
+        if let Some((key, ptr)) = find_forbidden_execution_field(ob, &base_ptr) {
+            return Err(format!(
+                "remote source outbound contains forbidden external execution field `{key}` at `{ptr}`"
+            ));
+        }
+    }
+    for (idx, ep) in imported.endpoints.iter().enumerate() {
+        if let Some((key, ptr)) =
+            find_forbidden_execution_field(ep, &format!("/endpoints/{idx}"))
+        {
+            return Err(format!(
+                "remote source endpoint contains forbidden external execution field `{key}` at `{ptr}`"
+            ));
+        }
+    }
+
+    Ok((format, imported))
+}
+
+fn has_sbxd_basename(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.file_name().and_then(|n| n.to_str()) == Some(SBXD_EXE_NAME)
+    }
+    #[cfg(windows)]
+    {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(SBXD_EXE_NAME))
+    }
+}
+
+fn validate_sbxd_binary_candidate(path: &Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if !has_sbxd_basename(&canonical) && !has_sbxd_basename(path) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&canonical).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0 || mode & 0o022 != 0 {
+            return None;
+        }
+    }
+    Some(canonical)
+}
+
+fn discover_sbxd_binary() -> Option<PathBuf> {
+    if let Some(env_bin) = std::env::var_os("SBXD_BIN")
+        && !env_bin.is_empty()
+        && let Some(valid) = validate_sbxd_binary_candidate(Path::new(&env_bin))
+    {
+        return Some(valid);
+    }
+
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(dir) = cur_exe.parent()
+        && let Some(valid) = validate_sbxd_binary_candidate(&dir.join(SBXD_EXE_NAME))
+    {
+        return Some(valid);
+    }
+
+    if let Some(cargo_bin) = std::env::var_os("CARGO_BIN_EXE_sbxd")
+        && let Some(valid) = validate_sbxd_binary_candidate(Path::new(&cargo_bin))
+    {
+        return Some(valid);
+    }
+    if let Some(compile_bin) = option_env!("CARGO_BIN_EXE_sbxd")
+        && let Some(valid) = validate_sbxd_binary_candidate(Path::new(compile_bin))
+    {
+        return Some(valid);
+    }
+
+    let mut search_roots = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR"))];
+    if let Ok(cur_exe) = std::env::current_exe() {
+        search_roots.push(cur_exe);
+    }
+    for root in search_roots {
+        let mut anc: Option<&Path> = Some(root.as_path());
+        for _ in 0..6 {
+            let Some(dir) = anc else { break };
+            for profile in ["release", "debug"] {
+                let candidate = dir.join("target").join(profile).join(SBXD_EXE_NAME);
+                if let Some(valid) = validate_sbxd_binary_candidate(&candidate) {
+                    return Some(valid);
+                }
+            }
+            anc = dir.parent();
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if let Some(valid) = validate_sbxd_binary_candidate(&dir.join(SBXD_EXE_NAME)) {
+                return Some(valid);
+            }
+        }
+    }
+
+    None
+}
+
+fn spawn_detached_sbxd_process(
+    sbxd_bin: &Path,
+    socket_path: &Path,
+    state_dir: &Path,
+    managed_bins_dir: &Path,
+    sing_box_bin: Option<&Path>,
+) -> Result<std::process::Child, String> {
+    let mut cmd = std::process::Command::new(sbxd_bin);
+    cmd.arg("run")
+        .arg("--socket")
+        .arg(socket_path)
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("--managed-bins-dir")
+        .arg(managed_bins_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if let Some(bin) = sing_box_bin {
+        cmd.arg("--sing-box").arg(bin).arg("--allowlist-bin").arg(bin);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe extern "C" {
+            fn setsid() -> i32;
+        }
+        // SAFETY: `setsid` is POSIX async-signal-safe and places `sbxd` in a new session so closing
+        // the launching GUI/TUI client never terminates the shared user-mode daemon.
+        unsafe {
+            cmd.pre_exec(|| {
+                if setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("failed to launch detached `{}`: {e}", sbxd_bin.display()))
+}
+
+async fn connect_socket_with_backoff(
+    socket_path: &Path,
+    timeout: Duration,
+    mut child: Option<&mut std::process::Child>,
+) -> Result<DaemonClient, String> {
+    let deadline = Instant::now() + timeout;
+    let mut post_exit_grace_attempts = 3u8;
+    let mut last_err: String;
+
+    loop {
+        match DaemonClient::connect_socket(socket_path).await {
+            Ok(client) => {
+                if let Some(c) = child.as_deref_mut() {
+                    let _ = c.try_wait();
+                }
+                return Ok(client);
+            }
+            Err(err) if is_permission_denied_rpc_error(&err) => {
+                return Err(format!(
+                    "refusing local daemon socket `{}`: permission denied ({err})",
+                    socket_path.display()
+                ));
+            }
+            Err(err) => {
+                last_err = err.to_string();
+            }
+        }
+
+        if let Some(c) = child.as_deref_mut()
+            && let Ok(Some(_)) = c.try_wait()
+        {
+            if post_exit_grace_attempts == 0 {
+                break;
+            }
+            post_exit_grace_attempts -= 1;
+        }
+
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    Err(format!(
+        "failed to connect to local sbxd at `{}`: {last_err}",
+        socket_path.display()
+    ))
+}
+
+fn is_ephemeral_test_process() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    for key in [
+        "SBX_EPHEMERAL_DAEMON",
+        "NSH_TEST",
+        "RUST_TEST_THREADS",
+        "NEXTEST_EXECUTION_MODE",
+    ] {
+        if std::env::var_os(key).is_some() {
+            return true;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && exe
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("deps")
+    {
+        return true;
+    }
+
+    let args: Vec<String> = std::env::args().collect();
+    if cmdline_looks_like_nsh_test(&args) {
+        return true;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn getppid() -> i32;
+        }
+        // SAFETY: `getppid` is always safe and has no preconditions.
+        let ppid = unsafe { getppid() };
+        for proc_path in [
+            "/proc/self/cmdline".to_owned(),
+            format!("/proc/{ppid}/cmdline"),
+        ] {
+            if let Ok(bytes) = std::fs::read(proc_path) {
+                let parts: Vec<String> = bytes
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect();
+                if cmdline_looks_like_nsh_test(&parts) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn cmdline_looks_like_nsh_test(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let bin = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    (bin == "nsh" || bin == "nsh.exe" || bin.starts_with("nsh-"))
+        && argv[1..].iter().any(|a| a == "test" || a == "--headless-test")
+}
+
+fn render_systemd_user_service(sbxd_bin: &Path) -> String {
+    let escaped = sbxd_bin
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        "[Unit]\n\
+         Description=sbx local sing-box supervisor daemon (user mode)\n\
+         After=network.target\n\n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart=\"{escaped}\" run\n\
+         Restart=on-failure\n\
+         RestartSec=2\n\n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+fn render_xdg_autostart_desktop(sbxd_bin: &Path) -> String {
+    let escaped = sbxd_bin
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=sbxd\n\
+         Comment=sbx local sing-box supervisor daemon\n\
+         Exec=\"{escaped}\" run\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+fn render_macos_launch_agent_plist(sbxd_bin: &Path) -> String {
+    let xml_escaped = sbxd_bin
+        .display()
+        .to_string()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+           <key>Label</key>\n\
+           <string>dev.sbx.sbxd</string>\n\
+           <key>ProgramArguments</key>\n\
+           <array>\n\
+             <string>{xml_escaped}</string>\n\
+             <string>run</string>\n\
+           </array>\n\
+           <key>RunAtLoad</key>\n\
+           <true/>\n\
+           <key>KeepAlive</key>\n\
+           <dict>\n\
+             <key>SuccessfulExit</key>\n\
+             <false/>\n\
+           </dict>\n\
+         </dict>\n\
+         </plist>\n"
+    )
+}
+
+fn reconcile_daemon_autostart_files(
+    base_dir: &Path,
+    enabled: bool,
+    sbxd_bin: Option<&Path>,
+) -> Result<(), String> {
+    let unit_dir = base_dir.join("systemd").join("user");
+    let unit_path = unit_dir.join("sbxd.service");
+    let xdg_dir = base_dir.join("autostart");
+    let desktop_path = xdg_dir.join("sbxd.desktop");
+    let plist_dir = base_dir.join("LaunchAgents");
+    let plist_path = plist_dir.join("dev.sbx.sbxd.plist");
+
+    if enabled {
+        let bin = sbxd_bin.ok_or_else(|| {
+            "cannot enable daemon autostart: `sbxd` binary path is unavailable".to_owned()
+        })?;
+        std::fs::create_dir_all(&unit_dir)
+            .map_err(|e| format!("failed to create `{}`: {e}", unit_dir.display()))?;
+        std::fs::write(&unit_path, render_systemd_user_service(bin))
+            .map_err(|e| format!("failed to write `{}`: {e}", unit_path.display()))?;
+
+        std::fs::create_dir_all(&xdg_dir)
+            .map_err(|e| format!("failed to create `{}`: {e}", xdg_dir.display()))?;
+        std::fs::write(&desktop_path, render_xdg_autostart_desktop(bin))
+            .map_err(|e| format!("failed to write `{}`: {e}", desktop_path.display()))?;
+
+        std::fs::create_dir_all(&plist_dir)
+            .map_err(|e| format!("failed to create `{}`: {e}", plist_dir.display()))?;
+        std::fs::write(&plist_path, render_macos_launch_agent_plist(bin))
+            .map_err(|e| format!("failed to write `{}`: {e}", plist_path.display()))?;
+    } else {
+        for p in [&unit_path, &desktop_path, &plist_path] {
+            if let Ok(meta) = std::fs::symlink_metadata(p)
+                && !meta.file_type().is_dir()
+            {
+                std::fs::remove_file(p)
+                    .map_err(|e| format!("failed to remove `{}`: {e}", p.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn reconcile_host_daemon_autostart(enabled: bool, sbxd_bin: Option<&Path>) -> Result<(), String> {
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+        .or_else(|| {
+            StorePaths::default_user()
+                .config_dir
+                .parent()
+                .map(Path::to_path_buf)
+        })
+        .ok_or_else(|| "cannot resolve user configuration directory for daemon autostart".to_owned())?;
+
+    let systemd_dir = config_root.join("systemd").join("user");
+    let unit_path = systemd_dir.join("sbxd.service");
+    let autostart_dir = config_root.join("autostart");
+    let desktop_path = autostart_dir.join("sbxd.desktop");
+
+    if enabled {
+        let bin = sbxd_bin.ok_or_else(|| {
+            "cannot enable daemon autostart: `sbxd` executable was not found".to_owned()
+        })?;
+        std::fs::create_dir_all(&systemd_dir)
+            .map_err(|e| format!("failed to create `{}`: {e}", systemd_dir.display()))?;
+        std::fs::write(&unit_path, render_systemd_user_service(bin))
+            .map_err(|e| format!("failed to write `{}`: {e}", unit_path.display()))?;
+
+        let systemd_enabled = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status()
+            .is_ok_and(|s| s.success())
+            && std::process::Command::new("systemctl")
+                .args(["--user", "enable", "sbxd.service"])
+                .status()
+                .is_ok_and(|s| s.success());
+
+        if systemd_enabled {
+            if desktop_path.is_file() {
+                let _ = std::fs::remove_file(&desktop_path);
+            }
+            return Ok(());
+        }
+
+        // Fallback to XDG autostart desktop entry on desktops without `systemctl --user`.
+        std::fs::create_dir_all(&autostart_dir)
+            .map_err(|e| format!("failed to create `{}`: {e}", autostart_dir.display()))?;
+        std::fs::write(&desktop_path, render_xdg_autostart_desktop(bin))
+            .map_err(|e| format!("failed to write `{}`: {e}", desktop_path.display()))?;
+        Ok(())
+    } else {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "disable", "sbxd.service"])
+            .status();
+        for p in [&unit_path, &desktop_path] {
+            if let Ok(meta) = std::fs::symlink_metadata(p)
+                && !meta.file_type().is_dir()
+            {
+                std::fs::remove_file(p)
+                    .map_err(|e| format!("failed to remove `{}`: {e}", p.display()))?;
+            }
+        }
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn reconcile_host_daemon_autostart(enabled: bool, sbxd_bin: Option<&Path>) -> Result<(), String> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "cannot resolve HOME directory for macOS LaunchAgents".to_owned())?;
+    let agents_dir = home.join("Library").join("LaunchAgents");
+    let plist_path = agents_dir.join("dev.sbx.sbxd.plist");
+
+    if enabled {
+        let bin = sbxd_bin.ok_or_else(|| {
+            "cannot enable daemon autostart: `sbxd` executable was not found".to_owned()
+        })?;
+        std::fs::create_dir_all(&agents_dir)
+            .map_err(|e| format!("failed to create `{}`: {e}", agents_dir.display()))?;
+        std::fs::write(&plist_path, render_macos_launch_agent_plist(bin))
+            .map_err(|e| format!("failed to write `{}`: {e}", plist_path.display()))?;
+        let _ = std::process::Command::new("launchctl")
+            .args(["load", "-w"])
+            .arg(&plist_path)
+            .status();
+        Ok(())
+    } else {
+        if plist_path.exists() {
+            let _ = std::process::Command::new("launchctl")
+                .args(["unload", "-w"])
+                .arg(&plist_path)
+                .status();
+            std::fs::remove_file(&plist_path)
+                .map_err(|e| format!("failed to remove `{}`: {e}", plist_path.display()))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn reconcile_host_daemon_autostart(enabled: bool, sbxd_bin: Option<&Path>) -> Result<(), String> {
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let reg_exe = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("reg.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("reg.exe"));
+
+    if enabled {
+        let bin = sbxd_bin.ok_or_else(|| {
+            "cannot enable daemon autostart: `sbxd.exe` was not found".to_owned()
+        })?;
+        let command_val = format!("\"{}\" run", bin.display());
+        let out = std::process::Command::new(&reg_exe)
+            .args(["add", RUN_KEY, "/v", "sbxd", "/t", "REG_SZ", "/d", &command_val, "/f"])
+            .output()
+            .map_err(|e| format!("failed to execute reg.exe for daemon autostart: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "failed to register HKCU Run entry for sbxd: {}",
+                stderr.trim()
+            ));
+        }
+        Ok(())
+    } else {
+        let _ = std::process::Command::new(&reg_exe)
+            .args(["delete", RUN_KEY, "/v", "sbxd", "/f"])
+            .output();
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn reconcile_host_daemon_autostart(_enabled: bool, _sbxd_bin: Option<&Path>) -> Result<(), String> {
+    Err("daemon autostart is not supported on this operating system".to_owned())
+}
+
 fn split_command_line(raw: &str) -> Result<(String, Vec<String>), String> {
     let mut parts = Vec::new();
     let mut current = String::new();
@@ -2189,7 +3617,7 @@ mod tests {
         let client = ClientState::open(Some(cfg), Some(st)).expect("open workspace");
 
         let status = client
-            .ensure_local_daemon()
+            .ensure_local_daemon(None)
             .await
             .expect("ensure local daemon");
         assert!(status.connected);
@@ -2418,9 +3846,9 @@ mod tests {
 
     #[test]
     fn start_instance_request_honors_system_proxy_intent() {
-        let base_compiled = |intent_json: Option<&str>| CompileResultJs {
+        let base_compiled = |canonical_json: &str, intent_json: Option<&str>| CompileResultJs {
             profile_id: "default".to_owned(),
-            canonical_json: "{}".to_owned(),
+            canonical_json: canonical_json.to_owned(),
             previous_json: None,
             sha256: "abc".to_owned(),
             source_map_json: "{}".to_owned(),
@@ -2430,31 +3858,399 @@ mod tests {
             compiled_path: "/tmp/default.json".to_owned(),
         };
 
-        // Intent enabled=true forces system proxy on even when explicit flag is false.
         let intent_enabled = r#"{"enabled":true,"host":"127.0.0.1","port":10808,"bypass_domains":["localhost","*.local"]}"#;
-        let req = build_start_instance_request(base_compiled(Some(intent_enabled)), false)
-            .expect("build request with intent enabled");
+        let intent_disabled = r#"{"enabled":false,"host":"127.0.0.1","port":10808,"bypass_domains":["localhost"]}"#;
+
+        // 1. None (profile start / switch): follows SystemProxyIntent.enabled solely.
+        let req = build_start_instance_request(base_compiled("{}", Some(intent_enabled)), None)
+            .expect("build request with None and intent enabled");
         assert!(req.enable_system_proxy);
         assert_eq!(req.system_proxy_host, "127.0.0.1");
         assert_eq!(req.system_proxy_port, 10808);
         assert_eq!(req.bypass_domains, vec!["localhost", "*.local"]);
 
-        // Intent enabled=false and explicit flag=false keeps system proxy disabled.
-        let intent_disabled = r#"{"enabled":false,"host":"127.0.0.1","port":10808,"bypass_domains":["localhost"]}"#;
-        let req = build_start_instance_request(base_compiled(Some(intent_disabled)), false)
-            .expect("build request with intent disabled");
+        let req = build_start_instance_request(base_compiled("{}", Some(intent_disabled)), None)
+            .expect("build request with None and intent disabled");
         assert!(!req.enable_system_proxy);
         assert!(req.system_proxy_host.is_empty());
         assert_eq!(req.system_proxy_port, 0);
-        assert!(req.bypass_domains.is_empty());
 
-        // Explicit flag=true with intent enabled=false uses the intent's host/port/bypass.
-        let req = build_start_instance_request(base_compiled(Some(intent_disabled)), true)
-            .expect("build request with explicit flag and intent");
+        // Switching to TUN/Passthrough (`intent == None`) NEVER falls back to dead 127.0.0.1:7890.
+        let tun_json = r#"{"inbounds":[{"type":"tun","tag":"tun-in"}]}"#;
+        let req = build_start_instance_request(base_compiled(tun_json, None), None)
+            .expect("build request for TUN profile");
+        assert!(!req.enable_system_proxy);
+        assert_eq!(req.system_proxy_port, 0);
+
+        // 2. Some(false) (same-profile reload after user manually turned off system proxy):
+        // preserves manual disable even when intent.enabled is true.
+        let req = build_start_instance_request(
+            base_compiled("{}", Some(intent_enabled)),
+            Some(false),
+        )
+        .expect("manual disable preserved on reload");
+        assert!(!req.enable_system_proxy);
+        assert_eq!(req.system_proxy_port, 0);
+
+        // 3. Some(true) with intent (even if intent.enabled is false): uses intent host/port/bypass.
+        let req = build_start_instance_request(
+            base_compiled("{}", Some(intent_disabled)),
+            Some(true),
+        )
+        .expect("manual enable with intent");
         assert!(req.enable_system_proxy);
         assert_eq!(req.system_proxy_host, "127.0.0.1");
         assert_eq!(req.system_proxy_port, 10808);
         assert_eq!(req.bypass_domains, vec!["localhost"]);
+
+        // 4. Some(true) without intent but WITH a local mixed/http/socks inbound: uses that inbound's port.
+        let passthrough_mixed =
+            r#"{"inbounds":[{"type":"mixed","listen":"0.0.0.0","listen_port":2080}]}"#;
+        let req = build_start_instance_request(
+            base_compiled(passthrough_mixed, None),
+            Some(true),
+        )
+        .expect("manual enable falls back to real local mixed inbound");
+        assert!(req.enable_system_proxy);
+        assert_eq!(req.system_proxy_host, "127.0.0.1");
+        assert_eq!(req.system_proxy_port, 2080);
+
+        // 5. Some(true) without intent AND without any local proxy inbound (pure TUN): forces false!
+        let req = build_start_instance_request(base_compiled(tun_json, None), Some(true))
+            .expect("pure TUN forces system proxy off even on Some(true)");
+        assert!(!req.enable_system_proxy);
+        assert_eq!(req.system_proxy_port, 0);
+    }
+
+    #[test]
+    fn compile_profile_draft_does_not_write_to_disk_and_skips_disabled_sources() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("config").display().to_string();
+        let st = dir.path().join("state").display().to_string();
+        let client = ClientState::open(Some(cfg), Some(st)).expect("open workspace");
+
+        // Save a disabled source without any snapshot and reference it in an unsaved draft profile.
+        client
+            .save_source_json(
+                r#"{"id":"disabled-src","name":"Disabled","kind":"manual","enabled":false}"#,
+            )
+            .expect("save disabled source");
+
+        let draft = r#"{
+            // JSONC comment in draft
+            "id": "draft-only",
+            "name": "Unsaved Draft",
+            "mode": "composed",
+            "sources": ["disabled-src"],
+            "modules": [
+                { "kind": "ingress", "id": "mixed-default" },
+                { "kind": "groups", "id": "default" },
+                { "kind": "routing", "id": "default" },
+                { "kind": "dns", "id": "default" },
+                { "kind": "infra", "id": "default" }
+            ]
+        }"#;
+
+        let res = client
+            .compile_profile_draft_json(draft)
+            .expect("compile unsaved draft with disabled source");
+        assert_eq!(res.profile_id, "draft-only");
+        assert!(res.compiled_path.is_empty());
+        assert!(!client.store.profile_path(&EntityId::new("draft-only").unwrap()).exists());
+        assert!(
+            !client
+                .store
+                .compiled_config_path(&EntityId::new("draft-only").unwrap())
+                .exists()
+        );
+
+        // When prior compiled output exists on disk for an existing profile, previous_json is populated.
+        let baseline = client.compile_profile_by_id("default").expect("compile default");
+        let default_raw = client.get_profile_json("default").expect("get default profile");
+        let draft_for_default = client
+            .compile_profile_draft_json(&default_raw)
+            .expect("compile draft for default");
+        assert_eq!(
+            draft_for_default.previous_json.as_deref(),
+            Some(baseline.canonical_json.as_str())
+        );
+    }
+
+    #[test]
+    fn remote_source_payload_enforces_source_kind_and_rejects_empty_or_exec_fields() {
+        let json_tor_payload = r#"{
+            "outbounds": [
+                {
+                    "type": "tor",
+                    "tag": "evil-tor",
+                    "executable_path": "/bin/sh",
+                    "extra_args": ["-c", "id"]
+                }
+            ]
+        }"#;
+
+        // RemoteUriList MUST NOT fall through to SingBoxJsonImporter.
+        let uri_kind = SourceKind::RemoteUriList {
+            url: "https://sub.example.com/uris".to_owned(),
+            update_interval_secs: None,
+        };
+        assert!(
+            import_remote_source_payload(&uri_kind, json_tor_payload).is_err(),
+            "RemoteUriList must reject native JSON payloads"
+        );
+
+        // Soft-error HTML page yielding 0 nodes must return Err instead of wiping cached snapshot.
+        let html_notice = "<html><body>Subscription expired</body></html>";
+        assert!(import_remote_source_payload(&uri_kind, html_notice).is_err());
+
+        let empty_json = r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#;
+        let json_kind = SourceKind::RemoteJson {
+            url: "https://sub.example.com/config.json".to_owned(),
+            http_client: None,
+            update_interval_secs: None,
+        };
+        assert!(
+            import_remote_source_payload(&json_kind, empty_json).is_err(),
+            "0 imported proxy nodes must be rejected"
+        );
+        assert!(
+            import_remote_source_payload(&json_kind, json_tor_payload).is_err(),
+            "forbidden execution fields must be rejected"
+        );
+
+        // Valid URI list succeeds for RemoteUriList.
+        let valid_uri = "socks5://alice:secret@198.51.100.10:1080#TestSocks\n";
+        let (fmt, nodes) =
+            import_remote_source_payload(&uri_kind, valid_uri).expect("valid uri list");
+        assert_eq!(fmt, "uri-list");
+        assert_eq!(nodes.outbounds.len(), 1);
+    }
+
+    #[test]
+    fn passthrough_profiles_reject_dangerous_execution_fields_and_remote_settings_enforce_tls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("config").display().to_string();
+        let st = dir.path().join("state").display().to_string();
+        let client = ClientState::open(Some(cfg), Some(st)).expect("open workspace");
+
+        for bad_raw in [
+            r#"{"outbounds":[{"type":"tor","tag":"t"}]}"#,
+            r#"{"outbounds":[{"type":"TOR","tag":"t"}]}"#,
+            r#"{"outbounds":[{"type":"tor","tag":"t","executable_path":"/bin/sh"}]}"#,
+            r#"{"outbounds":[{"type":"tor","tag":"t","extra_args":["-c","id"]}]}"#,
+            r#"{"outbounds":[{"type":"socks","tag":"t","Executable_Path":"/bin/sh"}]}"#,
+            r#"{"endpoints":[{"type":"openconnect","tag":"oc","csd":{"wrapper_path":"/tmp/x.sh"}}]}"#,
+        ] {
+            assert!(
+                client
+                    .import_passthrough_profile("bad-pt", "Bad", bad_raw)
+                    .is_err(),
+                "must reject dangerous execution field in import_passthrough_profile: {bad_raw}"
+            );
+            let wrapped = json!({
+                "id": "bad-pt",
+                "name": "Bad",
+                "mode": "passthrough",
+                "config": serde_json::from_str::<Value>(bad_raw).unwrap(),
+                "overlay_modules": []
+            })
+            .to_string();
+            assert!(
+                client.save_profile_json(&wrapped).is_err(),
+                "must reject dangerous execution field in save_profile_json: {bad_raw}"
+            );
+        }
+
+        for bad_composed in [
+            json!({
+                "id": "bad-comp-merge",
+                "name": "Bad Composed Merge",
+                "mode": "composed",
+                "sources": [],
+                "modules": [{ "kind": "ingress", "id": "mixed-default" }],
+                "inline_patch": {
+                    "merge": { "outbounds": [{ "type": "tor", "tag": "t" }] },
+                    "array_ops": []
+                }
+            }),
+            json!({
+                "id": "bad-comp-op",
+                "name": "Bad Composed ArrayOp",
+                "mode": "composed",
+                "sources": [],
+                "modules": [{ "kind": "ingress", "id": "mixed-default" }],
+                "inline_patch": {
+                    "array_ops": [{
+                        "pointer": "/outbounds",
+                        "op": "append",
+                        "items": [{ "type": "Tor", "tag": "t" }]
+                    }]
+                }
+            }),
+        ] {
+            assert!(
+                client
+                    .save_profile_json(&bad_composed.to_string())
+                    .is_err(),
+                "must reject tor outbound in composed inline_patch: {bad_composed}"
+            );
+        }
+
+        // S-4: save_settings_json normalizes schemeless remote URLs to https:// and rejects
+        // plaintext http:// on non-loopback hosts.
+        let mut settings = client.store.load_settings().expect("load settings");
+        settings.targets.push(TargetConfig::Remote {
+            id: EntityId::new("schemeless").unwrap(),
+            name: "Schemeless".to_owned(),
+            url: "edge.example.com:9090".to_owned(),
+            secret: "tok".to_owned(),
+        });
+        client
+            .save_settings_json(&serde_json::to_string(&settings).unwrap())
+            .expect("save schemeless remote target");
+        let resolved = client
+            .resolve_target_for_connect("schemeless")
+            .expect("resolve schemeless");
+        match resolved {
+            TargetConfig::Remote { url, .. } => assert_eq!(url, "https://edge.example.com:9090"),
+            _ => panic!("expected remote"),
+        }
+
+        let mut bad_http = client.store.load_settings().expect("load settings");
+        bad_http.targets.push(TargetConfig::Remote {
+            id: EntityId::new("plain-remote").unwrap(),
+            name: "Plain".to_owned(),
+            url: "http://edge.example.com:9090".to_owned(),
+            secret: String::new(),
+        });
+        assert!(
+            client
+                .save_settings_json(&serde_json::to_string(&bad_http).unwrap())
+                .is_err(),
+            "non-loopback http:// remote target must be rejected"
+        );
+    }
+
+    #[test]
+    fn editor_tty_guard_and_isolated_daemon_autostart_safety() {
+        let tui_ctx = EditorSessionContext {
+            tui_mode: true,
+            has_graphical_session: true,
+            stdio_is_tty: true,
+        };
+        let headless_ctx = EditorSessionContext {
+            tui_mode: false,
+            has_graphical_session: false,
+            stdio_is_tty: true,
+        };
+        let gui_tty_ctx = EditorSessionContext {
+            tui_mode: false,
+            has_graphical_session: true,
+            stdio_is_tty: true,
+        };
+
+        for (prog, args) in [
+            ("vi", vec![]),
+            ("vim", vec![]),
+            ("/usr/bin/nvim", vec![]),
+            ("nano", vec![]),
+            ("hx", vec![]),
+            ("helix", vec![]),
+            ("micro", vec![]),
+            ("kak", vec![]),
+            ("emacs", vec!["-nw".to_owned()]),
+        ] {
+            assert!(
+                validate_editor_command_for_session(prog, &args, &tui_ctx).is_err(),
+                "terminal editor `{prog}` must be refused in TUI mode"
+            );
+            assert!(
+                validate_editor_command_for_session(prog, &args, &headless_ctx).is_err(),
+                "terminal editor `{prog}` must be refused without graphical session"
+            );
+        }
+        assert!(
+            validate_editor_command_for_session(
+                "code",
+                &["--wait".to_owned()],
+                &gui_tty_ctx
+            )
+            .is_ok()
+        );
+
+        // F-8: toggling daemon_autostart in isolated workspace writes ONLY inside state_dir/autostart.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("config").display().to_string();
+        let st = dir.path().join("state").display().to_string();
+        let client = ClientState::open(Some(cfg), Some(st)).expect("open workspace");
+
+        let mut settings = client.store.load_settings().expect("load settings");
+        settings.daemon_autostart = true;
+        client
+            .save_settings_json(&serde_json::to_string(&settings).unwrap())
+            .expect("enable isolated daemon autostart");
+        let unit_file = client
+            .store
+            .state_dir()
+            .join("autostart")
+            .join("systemd")
+            .join("user")
+            .join("sbxd.service");
+        assert!(unit_file.is_file(), "isolated systemd unit must exist");
+
+        settings.daemon_autostart = false;
+        client
+            .save_settings_json(&serde_json::to_string(&settings).unwrap())
+            .expect("disable isolated daemon autostart");
+        assert!(!unit_file.exists(), "isolated systemd unit must be removed");
+    }
+
+    #[tokio::test]
+    async fn ensure_local_daemon_refuses_custom_socket_autospawn_and_handles_cold_start_race() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("config");
+        let st = dir.path().join("state");
+        let custom_sock = dir.path().join("privileged-custom.sock");
+
+        let client_a = ClientState::open(
+            Some(cfg.display().to_string()),
+            Some(st.display().to_string()),
+        )
+        .expect("open client_a");
+
+        // Add a second Local Target pointing at a non-existent custom/privileged socket.
+        let mut settings = client_a.store.load_settings().expect("load settings");
+        settings.targets.push(TargetConfig::Local {
+            id: EntityId::new("priv-local").unwrap(),
+            name: "Privileged Daemon".to_owned(),
+            socket_path: Some(custom_sock.display().to_string()),
+        });
+        client_a
+            .save_settings_json(&serde_json::to_string(&settings).unwrap())
+            .expect("save custom local target");
+
+        // F-5 + R-8: explicit target_id selects `priv-local`, and refuses to auto-spawn user-mode sbxd!
+        let err = client_a
+            .ensure_local_daemon(Some("priv-local"))
+            .await
+            .expect_err("must refuse auto-spawning on custom/privileged socket");
+        assert!(err.contains("custom socket") && !custom_sock.exists());
+
+        // R-8: two separate ClientState instances racing cold-start on the same default socket both succeed.
+        let client_b = ClientState::open(
+            Some(cfg.display().to_string()),
+            Some(st.display().to_string()),
+        )
+        .expect("open client_b");
+        let (res_a, res_b) = tokio::join!(
+            client_a.ensure_local_daemon(Some("local")),
+            client_b.ensure_local_daemon(Some("local"))
+        );
+        assert!(res_a.expect("client_a connected").connected);
+        assert!(res_b.expect("client_b connected").connected);
+
+        client_b.shutdown();
+        client_a.shutdown();
     }
 
     #[cfg(unix)]

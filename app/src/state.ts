@@ -31,6 +31,7 @@ import type {
   SourceRecord,
   SourceSnapshot,
   SourceWithSummary,
+  SystemProxyIntent,
   SystemProxyState,
   TailscaleEndpointInfo,
   TailscalePeerInfo,
@@ -114,6 +115,7 @@ export interface AppStore {
   setClashMode(mode: string): Promise<void>;
   selectOutbound(groupTag: string, outboundTag: string): Promise<void>;
   urlTest(outboundTag: string): Promise<void>;
+  setGroupExpand(groupTag: string, isExpand: boolean): Promise<void>;
   closeConnection(id: string): Promise<void>;
   closeAllConnections(): Promise<void>;
   clearLogs(): Promise<void>;
@@ -121,6 +123,7 @@ export interface AppStore {
   saveProfile(profile: ProfileRecord): void;
   deleteProfile(id: string): void;
   compileProfile(id: string): CompileResultJs;
+  compileProfileDraft(profileJson: string): CompileResultJs;
   checkConfig(compiledJson: string): Promise<CheckResultJs>;
   saveSource(source: SourceRecord): void;
   deleteSource(id: string): void;
@@ -211,6 +214,85 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
 
   const stops: Array<() => void> = [];
   const connMap = new Map<string, LiveConnection>();
+  let busyDepth = 0;
+  let targetSwitchGen = 0;
+
+  function beginBusy() {
+    busyDepth += 1;
+    if (busyDepth === 1) {
+      busy.set(true);
+    }
+  }
+
+  function endBusy() {
+    busyDepth = Math.max(0, busyDepth - 1);
+    if (busyDepth === 0) {
+      busy.set(false);
+    }
+  }
+
+  function resolveLocalProxyEndpointFromCompiled(
+    compiled: CompileResultJs,
+  ): { host: string; port: number; bypassDomains: string[] } | null {
+    if (compiled.systemProxyIntentJson) {
+      const intent = parseJson<SystemProxyIntent | null>(
+        compiled.systemProxyIntentJson,
+        null,
+      );
+      if (intent && intent.port > 0) {
+        return {
+          host: intent.host?.trim() || "127.0.0.1",
+          port: intent.port,
+          bypassDomains:
+            Array.isArray(intent.bypass_domains) && intent.bypass_domains.length > 0
+              ? intent.bypass_domains
+              : ["localhost", "127.0.0.1", "::1"],
+        };
+      }
+    }
+
+    const doc = parseJson<{ inbounds?: Array<Record<string, unknown>> }>(
+      compiled.canonicalJson,
+      {},
+    );
+    const inbounds = Array.isArray(doc.inbounds) ? doc.inbounds : [];
+    for (const wantedType of ["mixed", "http", "socks"]) {
+      for (const ib of inbounds) {
+        if (ib.type !== wantedType) continue;
+        const rawPort = ib.listen_port;
+        if (
+          typeof rawPort !== "number" ||
+          !Number.isInteger(rawPort) ||
+          rawPort <= 0 ||
+          rawPort > 65535
+        ) {
+          continue;
+        }
+        const rawListen =
+          typeof ib.listen === "string"
+            ? ib.listen.trim().replace(/^\[|\]$/g, "")
+            : "127.0.0.1";
+        let host: string | null = null;
+        if (rawListen === "" || rawListen === "0.0.0.0" || rawListen === "::") {
+          host = "127.0.0.1";
+        } else if (rawListen === "::1") {
+          host = "::1";
+        } else if (rawListen.toLowerCase() === "localhost") {
+          host = "localhost";
+        } else if (rawListen === "127.0.0.1" || /^127\.\d+\.\d+\.\d+$/.test(rawListen)) {
+          host = rawListen;
+        }
+        if (host) {
+          return {
+            host,
+            port: rawPort,
+            bypassDomains: ["localhost", "127.0.0.1", "::1"],
+          };
+        }
+      }
+    }
+    return null;
+  }
 
   function clearSubscriptions() {
     while (stops.length > 0) {
@@ -230,11 +312,61 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
       client.on("state", (raw) => {
         const next = parseJson<InstanceState | null>(raw, null);
         if (next) {
+          const prev = instanceState();
           instanceState.set(next);
-          const curProxy = systemProxy();
-          if (curProxy && curProxy.enabled !== next.systemProxyEnabled) {
-            systemProxy.set({ ...curProxy, enabled: next.systemProxyEnabled });
+
+          const curTarget = targetStatus();
+          if (curTarget?.targetKind === "remote") {
+            const remoteActive =
+              next.status === "running" ||
+              next.status === "starting" ||
+              next.status === "reloading";
+            if (
+              curTarget.connected !== remoteActive ||
+              curTarget.instanceAvailable !== remoteActive
+            ) {
+              targetStatus.set({
+                ...curTarget,
+                connected: remoteActive,
+                instanceAvailable: remoteActive,
+              });
+            }
+          } else {
+            const curProxy = systemProxy();
+            const wasActive =
+              prev.status === "running" ||
+              prev.status === "starting" ||
+              prev.status === "reloading";
+            const isStoppedOrFailed =
+              next.status === "stopped" || next.status === "failed";
+
+            if (isStoppedOrFailed && !next.systemProxyEnabled) {
+              // R-5: Do NOT overwrite a real `enabled: true` OS systemProxy state when stopped so
+              // residual OS proxies stay visible and turn-off-able. If a running instance just
+              // transitioned to stopped/failed, re-query actual OS proxy state from the daemon.
+              if (wasActive && curTarget?.daemonAvailable) {
+                void client
+                  .getSystemProxy()
+                  .then((proxyRaw) => {
+                    const actual = parseJson<SystemProxyState | null>(proxyRaw, null);
+                    if (actual) systemProxy.set(actual);
+                  })
+                  .catch(() => {});
+              }
+            } else if (curProxy && curProxy.enabled !== next.systemProxyEnabled) {
+              systemProxy.set({ ...curProxy, enabled: next.systemProxyEnabled });
+              if (curTarget?.daemonAvailable) {
+                void client
+                  .getSystemProxy()
+                  .then((proxyRaw) => {
+                    const actual = parseJson<SystemProxyState | null>(proxyRaw, null);
+                    if (actual) systemProxy.set(actual);
+                  })
+                  .catch(() => {});
+              }
+            }
           }
+
           if (next.status === "stopped" || next.status === "failed") {
             connMap.clear();
             connections.set([]);
@@ -254,7 +386,19 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
     stops.push(
       client.on("status", (raw) => {
         const next = parseJson<LiveStatusMetrics | null>(raw, null);
-        if (next) liveMetrics.set(next);
+        if (next) {
+          liveMetrics.set(next);
+          if (
+            targetStatus()?.targetKind === "remote" &&
+            instanceState().status !== "running"
+          ) {
+            instanceState.set({
+              ...instanceState(),
+              status: "running",
+              lastError: "",
+            });
+          }
+        }
       }),
     );
 
@@ -309,11 +453,20 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
         }
         for (const ev of parsed.events ?? []) {
           if (ev.type === "new" && ev.connection) {
+            // F-7: Filter historical already-closed connections from initial SubscribeConnections snapshots.
+            if ((ev.connection.closedAt ?? 0) > 0 || (ev.closedAt ?? 0) > 0) {
+              connMap.delete(ev.id);
+              continue;
+            }
             connMap.set(ev.id, {
               ...ev.connection,
               processPath: ev.connection.processInfo?.processPath,
             });
           } else if (ev.type === "update") {
+            if ((ev.closedAt ?? 0) > 0 || (ev.connection?.closedAt ?? 0) > 0) {
+              connMap.delete(ev.id);
+              continue;
+            }
             const existing = connMap.get(ev.id);
             if (existing) {
               connMap.set(ev.id, {
@@ -370,11 +523,20 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
             state: string;
             stateText: string;
             error: string;
+            lastError?: string;
             authChallenge?: {
               id?: string;
+              kind?: "form" | "browser" | "openUrl";
+              authUrl?: string | null;
+              banner?: string;
               message?: string;
+              error?: string;
               challenge?: {
-                kind?: string;
+                kind?: "form" | "browser" | "openUrl";
+                url?: string;
+                browser?: {
+                  url?: string;
+                };
                 form?: {
                   fields?: Array<{
                     submissionKey: string;
@@ -383,21 +545,35 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
                     value: string;
                   }>;
                 };
-              };
+              } | null;
             } | null;
           }>;
         }>(raw, {});
-        const mapped: VpnEndpointInfo[] = (parsed.endpoints ?? []).map((ep) => ({
-          endpointTag: ep.endpointTag,
-          endpointType: ep.endpointType,
-          protocolName: ep.protocolName,
-          state: ep.state,
-          stateText: ep.stateText,
-          error: ep.error,
-          challengeId: ep.authChallenge?.id,
-          challengeMessage: ep.authChallenge?.message,
-          challengeFields: ep.authChallenge?.challenge?.form?.fields,
-        }));
+        const mapped: VpnEndpointInfo[] = (parsed.endpoints ?? []).map((ep) => {
+          const ch = ep.authChallenge;
+          const kind = ch?.kind ?? ch?.challenge?.kind;
+          const url =
+            ch?.authUrl ||
+            ch?.challenge?.url ||
+            ch?.challenge?.browser?.url ||
+            undefined;
+          return {
+            endpointTag: ep.endpointTag,
+            endpointType: ep.endpointType,
+            protocolName: ep.protocolName,
+            state: ep.state,
+            stateText: ep.stateText,
+            error: ep.error || ep.lastError || "",
+            lastError: ep.lastError,
+            challengeId: ch?.id,
+            challengeKind: kind,
+            challengeBanner: ch?.banner || undefined,
+            challengeMessage: ch?.message || undefined,
+            challengeError: ch?.error || undefined,
+            challengeUrl: url,
+            challengeFields: ch?.challenge?.form?.fields,
+          };
+        });
         vpnEndpoints.set(mapped);
       }),
     );
@@ -467,8 +643,34 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
     try {
       const ver = parseJson<{ version?: string }>(await client.getInstanceVersion(), {});
       if (ver.version) instanceVersion.set(ver.version);
-    } catch {
+      if (status?.targetKind === "remote") {
+        instanceState.set({
+          ...instanceState(),
+          status: "running",
+          lastError: "",
+        });
+        if (!status.connected || !status.instanceAvailable) {
+          targetStatus.set({
+            ...status,
+            connected: true,
+            instanceAvailable: true,
+          });
+        }
+      }
+    } catch (err) {
       instanceVersion.set("");
+      if (status?.targetKind === "remote") {
+        instanceState.set({
+          ...instanceState(),
+          status: "failed",
+          lastError: String(err),
+        });
+        targetStatus.set({
+          ...status,
+          connected: false,
+          instanceAvailable: false,
+        });
+      }
     }
     try {
       clashMode.set(
@@ -483,24 +685,49 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
   }
 
   async function bootstrapRuntime() {
-    busy.set(true);
+    const myGen = ++targetSwitchGen;
+    beginBusy();
     try {
       const s = settings();
       const activeId = s.active_target_id ?? s.targets[0]?.id ?? "local";
       const activeTarget = s.targets.find((t) => t.id === activeId);
       let status: TargetStatusJs;
       if (!activeTarget || activeTarget.kind === "local") {
-        status = await client.ensureLocalDaemon();
+        status = await client.ensureLocalDaemon(activeTarget?.id ?? null);
       } else {
         status = await client.connectTarget(activeTarget.id);
       }
+      if (myGen !== targetSwitchGen) {
+        return;
+      }
       targetStatus.set(status);
+      if (status.targetKind === "remote" && status.connected) {
+        instanceState.set({
+          ...DEFAULT_INSTANCE_STATE,
+          status: status.instanceAvailable ? "running" : "stopped",
+        });
+      }
       await refreshDaemonMetadata();
+      if (myGen !== targetSwitchGen) {
+        return;
+      }
       startSubscriptions();
     } catch (e) {
-      showError(String(e));
+      if (myGen === targetSwitchGen) {
+        const s = settings();
+        const activeId = s.active_target_id ?? s.targets[0]?.id ?? "local";
+        const activeTarget = s.targets.find((t) => t.id === activeId);
+        if (activeTarget?.kind === "remote") {
+          instanceState.set({
+            ...DEFAULT_INSTANCE_STATE,
+            status: "failed",
+            lastError: String(e),
+          });
+        }
+        showError(String(e));
+      }
     } finally {
-      busy.set(false);
+      endBusy();
     }
   }
 
@@ -515,18 +742,30 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
   }
 
   async function switchTarget(targetId: string) {
-    busy.set(true);
+    const myGen = ++targetSwitchGen;
+    beginBusy();
     try {
-      const curSettings = settings();
-      const target = curSettings.targets.find((t) => t.id === targetId);
+      const initialSettings = settings();
+      const target = initialSettings.targets.find((t) => t.id === targetId);
       const status =
         target?.kind === "local"
-          ? await client.ensureLocalDaemon()
+          ? await client.ensureLocalDaemon(targetId)
           : await client.connectTarget(targetId);
+
+      if (myGen !== targetSwitchGen) {
+        return;
+      }
 
       clearSubscriptions();
       daemonInfo.set(null);
-      instanceState.set({ ...DEFAULT_INSTANCE_STATE });
+      instanceState.set(
+        status.targetKind === "remote" && status.connected
+          ? {
+              ...DEFAULT_INSTANCE_STATE,
+              status: status.instanceAvailable ? "running" : "stopped",
+            }
+          : { ...DEFAULT_INSTANCE_STATE },
+      );
       systemProxy.set(null);
       serviceStatus.set(null);
       binaries.set([]);
@@ -541,17 +780,23 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
       liveMetrics.set({ ...DEFAULT_METRICS });
       targetStatus.set(status);
 
-      const nextSettings: AppSettings = { ...curSettings, active_target_id: targetId };
+      const latestSettings = settings();
+      const nextSettings: AppSettings = { ...latestSettings, active_target_id: targetId };
       client.saveSettings(JSON.stringify(nextSettings));
       settings.set(nextSettings);
 
       await refreshDaemonMetadata();
+      if (myGen !== targetSwitchGen) {
+        return;
+      }
       startSubscriptions();
       showNotice(`Switched target to ${status.targetName}`);
     } catch (e) {
-      showError(String(e));
+      if (myGen === targetSwitchGen) {
+        showError(String(e));
+      }
     } finally {
-      busy.set(false);
+      endBusy();
     }
   }
 
@@ -561,10 +806,11 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
       showError("No Profile selected.");
       return null;
     }
-    busy.set(true);
+    beginBusy();
     try {
-      const enableProxy = systemProxy()?.enabled ?? false;
-      const res = await client.startProfile(id, enableProxy);
+      // R-3: Pass `null` (`None`) on Profile start so system proxy state is computed solely
+      // from the target Profile's compiled `SystemProxyIntent`.
+      const res = await client.startProfile(id, null);
       if (res.stateJson) {
         instanceState.set(parseJson<InstanceState>(res.stateJson, instanceState()));
       }
@@ -583,7 +829,7 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
       showError(String(e));
       return null;
     } finally {
-      busy.set(false);
+      endBusy();
     }
   }
 
@@ -593,10 +839,18 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
       showError("No Profile selected.");
       return null;
     }
-    busy.set(true);
+    beginBusy();
     try {
-      const enableProxy = systemProxy()?.enabled ?? false;
-      const res = await client.reloadProfile(id, enableProxy);
+      // R-3: Preserve runtime manual enable/disable ONLY when reloading the SAME running Profile;
+      // pass `null` (`None`) when switching to a different Profile.
+      const curInst = instanceState();
+      const isSameRunningProfile =
+        (curInst.status === "running" || curInst.status === "reloading") &&
+        curInst.profileId === id;
+      const proxyOverride = isSameRunningProfile
+        ? (systemProxy()?.enabled ?? curInst.systemProxyEnabled)
+        : null;
+      const res = await client.reloadProfile(id, proxyOverride);
       const parsedState = res.stateJson
         ? parseJson<InstanceState | null>(res.stateJson, null)
         : null;
@@ -622,12 +876,12 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
       showError(String(e));
       return null;
     } finally {
-      busy.set(false);
+      endBusy();
     }
   }
 
   async function stopActiveInstance(): Promise<ActionResultJs | null> {
-    busy.set(true);
+    beginBusy();
     try {
       const res = await client.stopInstance();
       if (res.stateJson) {
@@ -652,16 +906,36 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
       showError(String(e));
       return null;
     } finally {
-      busy.set(false);
+      endBusy();
     }
   }
 
   async function toggleSystemProxy(enabled: boolean) {
     try {
       const cur = systemProxy();
-      const host = cur?.host || "127.0.0.1";
-      const port = cur?.port && cur.port > 0 ? cur.port : 7890;
-      const bypass = cur?.bypassDomains ?? ["localhost", "127.0.0.1", "::1"];
+      let host = "";
+      let port = 0;
+      let bypass: string[] = [];
+
+      if (enabled) {
+        const activeId = instanceState().profileId || resolveValidActiveProfileId();
+        if (!activeId) {
+          showError("No active Profile selected to resolve local proxy inbound.");
+          return;
+        }
+        const compiled = client.compileProfile(activeId);
+        const endpoint = resolveLocalProxyEndpointFromCompiled(compiled);
+        if (!endpoint) {
+          showError(
+            `Profile "${activeId}" has no local HTTP, Mixed, or SOCKS proxy inbound (for example, pure TUN).`,
+          );
+          return;
+        }
+        host = endpoint.host;
+        port = endpoint.port;
+        bypass = endpoint.bypassDomains;
+      }
+
       const updated = parseJson<SystemProxyState>(
         await client.setSystemProxy(enabled, host, port, bypass),
         {
@@ -674,6 +948,12 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
         },
       );
       systemProxy.set(updated);
+      if (instanceState().status === "running") {
+        instanceState.set({
+          ...instanceState(),
+          systemProxyEnabled: updated.enabled,
+        });
+      }
       showNotice(enabled ? `System proxy enabled (${host}:${port})` : "System proxy disabled");
     } catch (e) {
       showError(String(e));
@@ -742,6 +1022,16 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
         showError(String(e));
       }
     },
+    async setGroupExpand(groupTag: string, isExpand: boolean) {
+      groups.set(
+        groups().map((g) => (g.tag === groupTag ? { ...g, isExpand } : g)),
+      );
+      try {
+        await client.setGroupExpand(groupTag, isExpand);
+      } catch {
+        // Optional UI preference RPC; local group state already updated.
+      }
+    },
     async closeConnection(id: string) {
       try {
         await client.closeConnection(id);
@@ -798,6 +1088,9 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
     compileProfile(id: string): CompileResultJs {
       return client.compileProfile(id);
     },
+    compileProfileDraft(profileJson: string): CompileResultJs {
+      return client.compileProfileDraft(profileJson);
+    },
     async checkConfig(compiledJson: string): Promise<CheckResultJs> {
       return client.checkConfig(compiledJson);
     },
@@ -824,7 +1117,7 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
       return res;
     },
     async fetchRemoteSource(sourceId: string): Promise<ImportResultJs> {
-      busy.set(true);
+      beginBusy();
       try {
         const res = await client.fetchRemoteSource(sourceId);
         refreshWorkspace();
@@ -833,7 +1126,7 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
         );
         return res;
       } finally {
-        busy.set(false);
+        endBusy();
       }
     },
     importPassthroughProfile(id: string, name: string, rawJson: string): ProfileRecord {
@@ -925,7 +1218,7 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
           refreshWorkspace();
           screen.set("sources");
           showNotice(`Importing remote Source "${source.name}"...`);
-          busy.set(true);
+          beginBusy();
           try {
             const res = await client.fetchRemoteSource(sourceId);
             refreshWorkspace();
@@ -933,7 +1226,7 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
               `Refreshed "${sourceId}": ${res.outboundsCount} outbounds, ${res.endpointsCount} endpoints`,
             );
           } finally {
-            busy.set(false);
+            endBusy();
           }
           return;
         }

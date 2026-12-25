@@ -40,6 +40,8 @@ pub enum ImportError {
     TooManyNodes { count: usize, limit: usize },
     #[error("URI length {len} bytes exceeds limit of {limit} bytes")]
     UriTooLong { len: usize, limit: usize },
+    #[error("unsafe host execution field rejected at `{pointer}`: {reason}")]
+    UnsafeConfig { pointer: String, reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +150,7 @@ pub fn import_passthrough_profile(
     if !config.is_object() {
         return Err(ImportError::UnsupportedFormat);
     }
+    validate_passthrough_no_host_exec(&config)?;
     Ok(Profile {
         id,
         name,
@@ -157,6 +160,59 @@ pub fn import_passthrough_profile(
             overlay_modules: Vec::new(),
         },
     })
+}
+
+fn validate_passthrough_no_host_exec(doc: &Value) -> Result<(), ImportError> {
+    if let Some(outbounds) = doc.get("outbounds").and_then(Value::as_array) {
+        for (idx, ob) in outbounds.iter().enumerate() {
+            if ob
+                .as_object()
+                .and_then(|o| o.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("tor"))
+            {
+                return Err(ImportError::UnsafeConfig {
+                    pointer: format!("/outbounds/{idx}/type"),
+                    reason: "outbound type `tor` is disallowed because it can spawn local binaries"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    check_host_exec_fields_recursive(doc, "")
+}
+
+fn check_host_exec_fields_recursive(value: &Value, pointer: &str) -> Result<(), ImportError> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let escaped = k.replace('~', "~0").replace('/', "~1");
+                let child_ptr = format!("{pointer}/{escaped}");
+                if !v.is_null()
+                    && matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "executable_path" | "extra_args" | "wrapper_path"
+                    )
+                {
+                    return Err(ImportError::UnsafeConfig {
+                        pointer: child_ptr,
+                        reason: format!(
+                            "host command execution field `{k}` is disallowed in imported configurations"
+                        ),
+                    });
+                }
+                check_host_exec_fields_recursive(v, &child_ptr)?;
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                check_host_exec_fields_recursive(item, &format!("{pointer}/{idx}"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Builds a `SourceSnapshot` from imported nodes with a deterministic lowercase SHA-256 `content_hash`.

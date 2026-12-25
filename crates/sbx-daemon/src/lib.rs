@@ -16,7 +16,7 @@ use tonic::transport::Server;
 
 use crate::binaries::BinaryManager;
 use crate::peer_auth::{PeerAuthPolicy, cleanup_socket};
-use crate::platform::create_platform_ops;
+use crate::platform::create_platform_ops_with_options;
 use crate::server::DaemonServiceImpl;
 use crate::supervisor::Supervisor;
 
@@ -129,14 +129,45 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let cfg = &options.config;
-    std::fs::create_dir_all(&cfg.state_dir)
-        .with_context(|| format!("failed to create state dir `{}`", cfg.state_dir.display()))?;
-    std::fs::create_dir_all(&cfg.managed_bins_dir).with_context(|| {
-        format!(
-            "failed to create managed bins dir `{}`",
-            cfg.managed_bins_dir.display()
-        )
-    })?;
+    #[cfg(target_os = "windows")]
+    if cfg.privileged {
+        platform::windows::ensure_privileged_dir(&cfg.state_dir)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| {
+                format!(
+                    "failed to harden privileged state dir `{}`",
+                    cfg.state_dir.display()
+                )
+            })?;
+        platform::windows::ensure_privileged_dir(&cfg.managed_bins_dir)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| {
+                format!(
+                    "failed to harden privileged managed bins dir `{}`",
+                    cfg.managed_bins_dir.display()
+                )
+            })?;
+    } else {
+        std::fs::create_dir_all(&cfg.state_dir)
+            .with_context(|| format!("failed to create state dir `{}`", cfg.state_dir.display()))?;
+        std::fs::create_dir_all(&cfg.managed_bins_dir).with_context(|| {
+            format!(
+                "failed to create managed bins dir `{}`",
+                cfg.managed_bins_dir.display()
+            )
+        })?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::create_dir_all(&cfg.state_dir)
+            .with_context(|| format!("failed to create state dir `{}`", cfg.state_dir.display()))?;
+        std::fs::create_dir_all(&cfg.managed_bins_dir).with_context(|| {
+            format!(
+                "failed to create managed bins dir `{}`",
+                cfg.managed_bins_dir.display()
+            )
+        })?;
+    }
 
     let binaries = Arc::new(BinaryManager::new(
         cfg.state_dir.clone(),
@@ -152,14 +183,18 @@ where
         let _ = shutdown_watch_tx.send(true);
     };
 
-    let platform = create_platform_ops();
-    let supervisor = Supervisor::new(cfg.state_dir.clone(), Arc::clone(&binaries), Arc::clone(&platform));
+    let platform = create_platform_ops_with_options(cfg.privileged, options.owner_uid);
+    let supervisor = Supervisor::new(
+        cfg.state_dir.clone(),
+        Arc::clone(&binaries),
+        Arc::clone(&platform),
+    );
     let service = DaemonServiceImpl::new(
         cfg.socket_path.clone(),
         cfg.privileged,
         Arc::clone(&binaries),
         Arc::clone(&supervisor),
-        platform,
+        Arc::clone(&platform),
         shutdown_watch_rx,
     );
 
@@ -168,9 +203,12 @@ where
 
     #[cfg(unix)]
     let serve_result = {
-        let incoming = peer_auth::bind_unix_listener(&socket_path, policy).with_context(|| {
-            format!("failed to bind Unix socket `{}`", socket_path.display())
-        })?;
+        let peer_platform = Arc::clone(&platform);
+        let incoming = peer_auth::bind_unix_listener(&socket_path, policy)
+            .with_context(|| {
+                format!("failed to bind Unix socket `{}`", socket_path.display())
+            })?
+            .with_peer_uid_observer(Arc::new(move |uid| peer_platform.record_peer_uid(uid)));
         tracing::info!(
             socket = %socket_path.display(),
             privileged = cfg.privileged,

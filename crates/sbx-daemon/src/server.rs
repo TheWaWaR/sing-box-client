@@ -46,6 +46,30 @@ impl DaemonServiceImpl {
             shutdown_rx,
         }
     }
+
+    fn capture_peer_context<T>(&self, request: &Request<T>) {
+        #[cfg(unix)]
+        if let Some(info) = request
+            .extensions()
+            .get::<tonic::transport::server::UdsConnectInfo>()
+            && let Some(cred) = &info.peer_cred
+            && cred.uid() > 0
+        {
+            self.platform.record_peer_uid(cred.uid());
+        }
+        #[cfg(windows)]
+        if let Some(info) = request
+            .extensions()
+            .get::<crate::peer_auth::WindowsPipeConnectInfo>()
+            && let Some(sid) = info.client_sid.as_deref()
+        {
+            self.platform.record_peer_sid(sid);
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = request;
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -55,7 +79,8 @@ impl DaemonService for DaemonServiceImpl {
     type InstallBinaryStream =
         Pin<Box<dyn Stream<Item = Result<BinaryInstallProgress, Status>> + Send + 'static>>;
 
-    async fn get_daemon_info(&self, _request: Request<()>) -> Result<Response<DaemonInfo>, Status> {
+    async fn get_daemon_info(&self, request: Request<()>) -> Result<Response<DaemonInfo>, Status> {
+        self.capture_peer_context(&request);
         let privilege_mode = if self.privileged {
             PrivilegeMode::System as i32
         } else {
@@ -81,8 +106,9 @@ impl DaemonService for DaemonServiceImpl {
 
     async fn subscribe_instance_state(
         &self,
-        _request: Request<()>,
+        request: Request<()>,
     ) -> Result<Response<Self::SubscribeInstanceStateStream>, Status> {
+        self.capture_peer_context(&request);
         let mut state_rx = self.supervisor.subscribe_state();
         let mut shutdown_rx = self.shutdown_rx.clone();
 
@@ -124,6 +150,7 @@ impl DaemonService for DaemonServiceImpl {
         &self,
         request: Request<StartInstanceRequest>,
     ) -> Result<Response<InstanceActionResponse>, Status> {
+        self.capture_peer_context(&request);
         let resp = self.supervisor.start_instance(request.into_inner()).await;
         Ok(Response::new(resp))
     }
@@ -132,14 +159,16 @@ impl DaemonService for DaemonServiceImpl {
         &self,
         request: Request<StartInstanceRequest>,
     ) -> Result<Response<InstanceActionResponse>, Status> {
+        self.capture_peer_context(&request);
         let resp = self.supervisor.reload_instance(request.into_inner()).await;
         Ok(Response::new(resp))
     }
 
     async fn stop_instance(
         &self,
-        _request: Request<()>,
+        request: Request<()>,
     ) -> Result<Response<InstanceActionResponse>, Status> {
+        self.capture_peer_context(&request);
         let resp = self.supervisor.stop_instance().await;
         Ok(Response::new(resp))
     }
@@ -155,8 +184,9 @@ impl DaemonService for DaemonServiceImpl {
 
     async fn get_system_proxy(
         &self,
-        _request: Request<()>,
+        request: Request<()>,
     ) -> Result<Response<SystemProxyState>, Status> {
+        self.capture_peer_context(&request);
         let platform = Arc::clone(&self.platform);
         let state = tokio::task::spawn_blocking(move || platform.get_system_proxy())
             .await
@@ -168,6 +198,7 @@ impl DaemonService for DaemonServiceImpl {
         &self,
         request: Request<SetSystemProxyRequest>,
     ) -> Result<Response<SystemProxyState>, Status> {
+        self.capture_peer_context(&request);
         let req = request.into_inner();
         let state = self
             .supervisor

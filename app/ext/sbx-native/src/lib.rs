@@ -25,6 +25,15 @@ use crate::dto::{
     system_proxy_state_to_value, version_to_value,
 };
 
+/// Aborts an in-flight background progress task if the outer async call is dropped early.
+struct TaskAbortGuard(tokio::task::AbortHandle);
+
+impl Drop for TaskAbortGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Registers the `sbx-native` module exports for TSX (`import { SbxClient } from "sbx-native"`).
 #[native_module("sbx-native")]
 fn native(registry: &mut Registry) {
@@ -213,6 +222,13 @@ impl SbxClient {
         self.state.compile_profile_by_id(&profile_id)
     }
 
+    /// Deterministically compiles an in-memory `Profile` JSON/JSONC draft against saved workspace
+    /// Modules and enabled Source snapshots without writing `profiles/<id>.json` or
+    /// `compiled/<id>.*` to disk (still loading prior `compiled/<id>.json` if present for diffing).
+    pub fn compile_profile_draft(&self, profile_json: String) -> Result<CompileResultJs, String> {
+        self.state.compile_profile_draft_json(&profile_json)
+    }
+
     /// Validates a compiled sing-box JSON config against Tier 3 deprecated field rules and
     /// `sing-box check` (preferring a connected local daemon, falling back to a local binary).
     pub async fn check_config(
@@ -239,13 +255,14 @@ impl SbxClient {
     // Daemon & Targets
     // -----------------------------------------------------------------------
 
-    /// Connects to the configured local `sbxd` daemon socket, spawning an embedded user-mode
-    /// `sbxd` instance in the background if none is currently listening.
+    /// Connects to the configured local `sbxd` daemon socket (optionally targeting a specific
+    /// Local Target `target_id`), auto-starting a user-mode `sbxd` only on the default user socket.
     pub async fn ensure_local_daemon(
         this: Instance<SbxClient>,
+        target_id: Option<String>,
     ) -> Result<TargetStatusJs, String> {
         let state = this.with(|c| Arc::clone(&c.state));
-        background(async move { state.ensure_local_daemon().await })
+        background(async move { state.ensure_local_daemon(target_id.as_deref()).await })
             .await
             .map_err(|e| format!("ensureLocalDaemon task failed: {e}"))?
     }
@@ -289,10 +306,13 @@ impl SbxClient {
     }
 
     /// Compiles and starts a Profile on the connected local `sbxd` daemon.
+    ///
+    /// When `enable_system_proxy` is `None`, system proxy activation is determined solely from
+    /// the Profile's compiled `SystemProxyIntent`.
     pub async fn start_profile(
         this: Instance<SbxClient>,
         profile_id: String,
-        enable_system_proxy: bool,
+        enable_system_proxy: Option<bool>,
     ) -> Result<ActionResultJs, String> {
         let state = this.with(|c| Arc::clone(&c.state));
         background(async move {
@@ -305,10 +325,13 @@ impl SbxClient {
     }
 
     /// Compiles and reloads a Profile on the connected local `sbxd` daemon with rollback safety.
+    ///
+    /// Pass `Some(current_enabled)` when reloading the currently running Profile to preserve a
+    /// user's runtime manual toggle, or `None` when switching to a different Profile.
     pub async fn reload_profile(
         this: Instance<SbxClient>,
         profile_id: String,
-        enable_system_proxy: bool,
+        enable_system_proxy: Option<bool>,
     ) -> Result<ActionResultJs, String> {
         let state = this.with(|c| Arc::clone(&c.state));
         background(async move {
@@ -421,9 +444,13 @@ impl SbxClient {
         #[args(progressJson)] on_progress: Callback<String>,
     ) -> Result<String, String> {
         let state = this.with(|c| Arc::clone(&c.state));
+        let state_for_reg = Arc::clone(&state);
         let (tx, mut rx) = mpsc::channel::<String>(32);
 
         let handle = background(async move {
+            if state.is_disposed() {
+                return Err("client has been disposed".to_owned());
+            }
             let mut daemon = state.daemon_client().await?;
             let mut stream = daemon
                 .install_binary(version)
@@ -431,17 +458,25 @@ impl SbxClient {
                 .map_err(|e| e.to_string())?;
             let mut last_json = String::new();
             while let Some(item) = stream.next().await {
+                if state.is_disposed() {
+                    return Err("client has been disposed".to_owned());
+                }
                 let progress = item.map_err(|e| e.to_string())?;
                 let json = serde_json::to_string(&binary_install_progress_to_value(&progress))
                     .map_err(|e| e.to_string())?;
                 last_json = json.clone();
-                let _ = tx.send(json).await;
+                if tx.send(json).await.is_err() {
+                    break;
+                }
                 if !progress.error.is_empty() {
                     return Err(progress.error);
                 }
             }
             Ok::<String, String>(last_json)
         });
+        let abort_handle = handle.abort_handle();
+        state_for_reg.register_subscription(abort_handle.clone());
+        let _abort_guard = TaskAbortGuard(abort_handle);
 
         while let Some(msg) = rx.recv().await {
             on_progress.post(msg);
@@ -535,6 +570,24 @@ impl SbxClient {
         .map_err(|e| format!("urlTest task failed: {e}"))?
     }
 
+    /// Updates the expanded/collapsed state of an outbound group on the running `sing-box` instance.
+    pub async fn set_group_expand(
+        this: Instance<SbxClient>,
+        group_tag: String,
+        is_expand: bool,
+    ) -> Result<(), String> {
+        let state = this.with(|c| Arc::clone(&c.state));
+        background(async move {
+            let mut instance = state.instance_client().await?;
+            instance
+                .set_group_expand(group_tag, is_expand)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("setGroupExpand task failed: {e}"))?
+    }
+
     /// Closes a single active connection by its identifier on the running `sing-box` instance.
     pub async fn close_connection(this: Instance<SbxClient>, id: String) -> Result<(), String> {
         let state = this.with(|c| Arc::clone(&c.state));
@@ -583,9 +636,13 @@ impl SbxClient {
         #[args(progressJson)] on_progress: Callback<String>,
     ) -> Result<String, String> {
         let state = this.with(|c| Arc::clone(&c.state));
+        let state_for_reg = Arc::clone(&state);
         let (tx, mut rx) = mpsc::channel::<String>(32);
 
         let handle = background(async move {
+            if state.is_disposed() {
+                return Err("client has been disposed".to_owned());
+            }
             let mut instance = state.instance_client().await?;
             let mut stream = instance
                 .start_stun_test(server, outbound_tag)
@@ -593,17 +650,25 @@ impl SbxClient {
                 .map_err(|e| e.to_string())?;
             let mut last_json = String::new();
             while let Some(item) = stream.next().await {
+                if state.is_disposed() {
+                    return Err("client has been disposed".to_owned());
+                }
                 let progress = item.map_err(|e| e.to_string())?;
                 let json = serde_json::to_string(&stun_progress_to_value(&progress))
                     .map_err(|e| e.to_string())?;
                 last_json = json.clone();
-                let _ = tx.send(json).await;
+                if tx.send(json).await.is_err() {
+                    break;
+                }
                 if !progress.error.is_empty() {
                     return Err(progress.error);
                 }
             }
             Ok::<String, String>(last_json)
         });
+        let abort_handle = handle.abort_handle();
+        state_for_reg.register_subscription(abort_handle.clone());
+        let _abort_guard = TaskAbortGuard(abort_handle);
 
         while let Some(msg) = rx.recv().await {
             on_progress.post(msg);
@@ -624,9 +689,13 @@ impl SbxClient {
         #[args(progressJson)] on_progress: Callback<String>,
     ) -> Result<String, String> {
         let state = this.with(|c| Arc::clone(&c.state));
+        let state_for_reg = Arc::clone(&state);
         let (tx, mut rx) = mpsc::channel::<String>(32);
 
         let handle = background(async move {
+            if state.is_disposed() {
+                return Err("client has been disposed".to_owned());
+            }
             let mut instance = state.instance_client().await?;
             let mut stream = instance
                 .start_network_quality_test(NetworkQualityTestRequest {
@@ -640,17 +709,25 @@ impl SbxClient {
                 .map_err(|e| e.to_string())?;
             let mut last_json = String::new();
             while let Some(item) = stream.next().await {
+                if state.is_disposed() {
+                    return Err("client has been disposed".to_owned());
+                }
                 let progress = item.map_err(|e| e.to_string())?;
                 let json = serde_json::to_string(&network_quality_progress_to_value(&progress))
                     .map_err(|e| e.to_string())?;
                 last_json = json.clone();
-                let _ = tx.send(json).await;
+                if tx.send(json).await.is_err() {
+                    break;
+                }
                 if !progress.error.is_empty() {
                     return Err(progress.error);
                 }
             }
             Ok::<String, String>(last_json)
         });
+        let abort_handle = handle.abort_handle();
+        state_for_reg.register_subscription(abort_handle.clone());
+        let _abort_guard = TaskAbortGuard(abort_handle);
 
         while let Some(msg) = rx.recv().await {
             on_progress.post(msg);

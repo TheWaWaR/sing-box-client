@@ -1,5 +1,6 @@
-import { computed, signal, Text, View } from "nsh";
-import type { CheckResultJs } from "sbx-native";
+import { computed, Text, View } from "nsh";
+import { Button } from "nsh/base";
+import { isAvailable } from "nsh/desktop";
 import {
   ActionButton,
   ChipButton,
@@ -17,7 +18,6 @@ import {
   type ArrayPatchOp,
   type DetourBinding,
   type DnsModuleData,
-  type GroupKind,
   type GroupSpec,
   type GroupsModuleData,
   type InfraModuleData,
@@ -29,6 +29,20 @@ import {
   type RoutingModuleData,
   type SourceOrigin,
 } from "../types";
+import {
+  getModulesDraftSession,
+  hasJsoncComments,
+  parseJsoncObject,
+  parseJsoncValue,
+  parseRawModuleJsonc,
+  type ArrayPatchOpDraft,
+  type ConditionRowDraft,
+  type DetourBindingDraft,
+  type GroupDraft,
+  type ModulesPendingSwitch,
+  type NodeFilterDraft,
+  type PipelineRuleDraft,
+} from "./authoringDrafts";
 
 const KIND_META: Record<ModuleKind, { label: string; short: string; desc: string }> = {
   ingress: {
@@ -93,6 +107,7 @@ const ARRAY_PATCH_MODES: readonly ArrayPatchMode[] = ["prepend", "append", "repl
 const ROUTE_QUICK_CONDITION_KEYS = [
   "domain",
   "domain_suffix",
+  "domain_regex",
   "ip_cidr",
   "rule_set",
   "protocol",
@@ -106,6 +121,7 @@ const ROUTE_QUICK_CONDITION_KEYS = [
 const DNS_QUICK_CONDITION_KEYS = [
   "domain",
   "domain_suffix",
+  "domain_regex",
   "rule_set",
   "query_type",
   "clash_mode",
@@ -126,17 +142,26 @@ const DNS_ACTION_KEYS: Record<string, true> = {
   method: true,
 };
 
+// Regex list keys MUST use newline separation so `{m,n}` quantifiers and commas inside
+// patterns are never split into broken fragments (F-4).
+const LINE_LIST_CONDITION_KEYS: Record<string, true> = {
+  domain_regex: true,
+  process_path_regex: true,
+};
+
+// Non-regex list keys where commas cannot appear inside individual entries.
 const LIST_CONDITION_KEYS: Record<string, true> = {
   domain: true,
   domain_suffix: true,
   domain_keyword: true,
-  domain_regex: true,
   ip_cidr: true,
   source_ip_cidr: true,
   rule_set: true,
   protocol: true,
   process_name: true,
   process_path: true,
+  port_range: true,
+  source_port_range: true,
   inbound: true,
   network: true,
   query_type: true,
@@ -153,60 +178,23 @@ const BOOLEAN_CONDITION_KEYS: Record<string, true> = {
   no_drop: true,
 };
 
-interface NodeFilterDraft {
-  sources: string[];
-  outboundTypesText: string;
-  includeRegex: string;
-  excludeRegex: string;
-  includeEndpoints: boolean;
-}
-
-interface GroupDraft {
-  tag: string;
-  kind: GroupKind;
-  explicitMembersText: string;
-  filters: NodeFilterDraft[];
-  defaultTag: string;
-  emptyFallback: string;
-  url: string;
-  interval: string;
-  toleranceText: string;
-  idleTimeout: string;
-  interruptExistConnections: boolean | null;
-}
-
-interface DetourBindingDraft {
-  id: string;
-  targetSources: string[];
-  targetTagsText: string;
-  includeRegex: string;
-  detour: string;
-}
-
-interface ConditionRowDraft {
-  key: string;
-  valueText: string;
-}
-
-interface PipelineRuleDraft {
-  action: string;
-  outbound: string;
-  server: string;
-  method: string;
-  conditions: ConditionRowDraft[];
-  newCondKey: string;
-  newCondValue: string;
-}
-
-interface ArrayPatchOpDraft {
-  pointer: string;
-  mode: ArrayPatchMode;
-  itemsText: string;
-}
-
 function splitCsv(text: string): string[] {
   return text
     .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+function splitLines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+function splitCsvOrLines(text: string): string[] {
+  return text
+    .split(/[,\r\n]+/)
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
 }
@@ -226,14 +214,21 @@ function moveItem<T>(list: readonly T[], index: number, delta: number): T[] {
   return copy;
 }
 
-function formatConditionValue(value: unknown): string {
+function formatConditionValue(key: string, value: unknown): string {
   if (typeof value === "string") return value;
   if (typeof value === "boolean" || typeof value === "number") return String(value);
   if (Array.isArray(value)) {
+    if (LINE_LIST_CONDITION_KEYS[key]) {
+      if (value.length === 0) return "[]";
+      if (value.every((v) => typeof v === "string" && !v.includes("\n"))) {
+        return (value as string[]).join("\n");
+      }
+      return JSON.stringify(value);
+    }
     const allPrimitive = value.every(
       (v) => typeof v === "string" || typeof v === "number",
     );
-    if (allPrimitive) {
+    if (allPrimitive && value.length > 0) {
       return value.map((v) => String(v)).join(", ");
     }
     return JSON.stringify(value);
@@ -243,8 +238,25 @@ function formatConditionValue(value: unknown): string {
 
 function parseConditionValue(key: string, rawInput: string): unknown {
   const trimmed = rawInput.trim();
+
+  if (LINE_LIST_CONDITION_KEYS[key]) {
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      try {
+        const parsed = parseJsoncValue(trimmed);
+        if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
+          return parsed;
+        }
+      } catch {
+        // Treat as raw regex character class (e.g. `[a-z0-9]{1,3}`) rather than JSON array.
+      }
+    }
+    const lines = splitLines(rawInput);
+    if (lines.length === 0) return "";
+    return lines.length === 1 ? lines[0]! : lines;
+  }
+
   if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
-    return JSON.parse(trimmed) as unknown;
+    return parseJsoncValue(trimmed);
   }
   if (trimmed === "true") return true;
   if (trimmed === "false") return false;
@@ -252,8 +264,8 @@ function parseConditionValue(key: string, rawInput: string): unknown {
     return trimmed === "1" || trimmed.toLowerCase() === "yes" || trimmed.toLowerCase() === "true";
   }
   if (NUMERIC_CONDITION_KEYS[key]) {
-    if (trimmed.includes(",")) {
-      const nums = splitCsv(trimmed).map((item) => {
+    if (trimmed.includes(",") || trimmed.includes("\n")) {
+      const nums = splitCsvOrLines(trimmed).map((item) => {
         const n = Number.parseInt(item, 10);
         if (!Number.isFinite(n)) throw new Error(`Invalid number "${item}" for condition "${key}"`);
         return n;
@@ -264,8 +276,8 @@ function parseConditionValue(key: string, rawInput: string): unknown {
     if (!Number.isFinite(n)) throw new Error(`Invalid number "${trimmed}" for condition "${key}"`);
     return n;
   }
-  if (LIST_CONDITION_KEYS[key] && trimmed.includes(",")) {
-    return splitCsv(trimmed);
+  if (LIST_CONDITION_KEYS[key] && (trimmed.includes(",") || trimmed.includes("\n"))) {
+    return splitCsvOrLines(trimmed);
   }
   return trimmed;
 }
@@ -280,7 +292,7 @@ function ruleToDraft(rule: Record<string, unknown>, isDns: boolean): PipelineRul
   const conditions: ConditionRowDraft[] = [];
   for (const [k, v] of Object.entries(rule)) {
     if (reserved[k]) continue;
-    conditions.push({ key: k, valueText: formatConditionValue(v) });
+    conditions.push({ key: k, valueText: formatConditionValue(k, v) });
   }
   return {
     action,
@@ -288,7 +300,7 @@ function ruleToDraft(rule: Record<string, unknown>, isDns: boolean): PipelineRul
     server,
     method,
     conditions,
-    newCondKey: isDns ? "domain_suffix" : "domain_suffix",
+    newCondKey: "domain_suffix",
     newCondValue: "",
   };
 }
@@ -309,7 +321,8 @@ function draftToRule(draft: PipelineRuleDraft, isDns: boolean): Record<string, u
       obj.method = draft.method.trim();
     }
   } else {
-    if (draft.action === "route" && draft.outbound.trim()) {
+    // sing-box >= 1.14 supports target `outbound` on both `route` and scoped `bypass` rules (F-4).
+    if ((draft.action === "route" || draft.action === "bypass") && draft.outbound.trim()) {
       obj.outbound = draft.outbound.trim();
     }
     if (draft.action === "reject" && draft.method.trim()) {
@@ -322,7 +335,12 @@ function draftToRule(draft: PipelineRuleDraft, isDns: boolean): Record<string, u
   return obj;
 }
 
-function createDefaultModule(kind: ModuleKind, id: string, name: string, notes: string | null): ModuleRecord {
+function createDefaultModule(
+  kind: ModuleKind,
+  id: string,
+  name: string,
+  notes: string | null,
+): ModuleRecord {
   switch (kind) {
     case "ingress":
       return {
@@ -473,98 +491,78 @@ function uniqueInboundTag(inbounds: readonly Record<string, unknown>[], baseTag:
 export function ModulesScreen(props: { store: AppStore }) {
   const store = props.store;
   const terminal = isTerminal();
+  const desktopAvailable =
+    typeof isAvailable === "function"
+      ? (isAvailable as unknown as () => boolean)()
+      : Boolean(isAvailable);
+  const canUseExternalEditor = desktopAvailable && !terminal;
 
-  const activeKind = signal<ModuleKind>("ingress");
-  const selectedModuleId = signal<string>("");
-  const editorMode = signal<"structured" | "raw">("structured");
-  const showNewForm = signal(false);
-
-  // New module form
-  const newModId = signal("");
-  const newModName = signal("");
-  const newModNotes = signal("");
-
-  // Shared metadata drafts
-  const draftName = signal("");
-  const draftNotes = signal("");
-  const editorError = signal<string | null>(null);
-
-  // Raw JSONC draft
-  const rawJsonc = signal("");
-  const rawError = signal<string | null>(null);
-
-  // Quick check active profile feedback
-  const checkingProfile = signal(false);
-  const quickCheckResult = signal<{
-    profileId: string;
-    check: CheckResultJs;
-    origin: SourceOrigin | null;
-  } | null>(null);
-
-  // --- Ingress drafts ---
-  const draftInbounds = signal<Record<string, unknown>[]>([]);
-  const draftProxyEnabled = signal(false);
-  const draftProxyHost = signal("127.0.0.1");
-  const draftProxyPort = signal("7890");
-  const draftProxyBypassText = signal("localhost, 127.0.0.1, ::1");
-
-  // --- Groups drafts ---
-  const draftGroups = signal<GroupDraft[]>([]);
-  const draftDetours = signal<DetourBindingDraft[]>([]);
-  const draftExtraOutbounds = signal<Record<string, unknown>[]>([]);
-  const draftExtraEndpoints = signal<Record<string, unknown>[]>([]);
-
-  // --- Routing drafts ---
-  const draftRouteRules = signal<PipelineRuleDraft[]>([]);
-  const draftRuleSets = signal<Record<string, unknown>[]>([]);
-  const draftFinalOutbound = signal("");
-  const draftRouteOptions = signal<Record<string, unknown>>({});
-  const newRsTag = signal("");
-  const newRsType = signal<"remote" | "local">("remote");
-  const newRsFormat = signal<"binary" | "source">("binary");
-  const newRsLocation = signal("");
-  const newRsHttpClient = signal("");
-
-  // --- DNS drafts ---
-  const draftDnsServers = signal<Record<string, unknown>[]>([]);
-  const draftDnsRules = signal<PipelineRuleDraft[]>([]);
-  const draftFinalServer = signal("");
-  const draftDnsOptions = signal<Record<string, unknown>>({});
-  const newDnsTag = signal("");
-  const newDnsType = signal<string>("https");
-  const newDnsServer = signal("1.1.1.1");
-  const newDnsDetour = signal("");
-
-  // --- Infra drafts ---
-  const draftLogLevel = signal("info");
-  const draftLogTimestamp = signal(true);
-  const draftLogExtra = signal<Record<string, unknown>>({});
-  const draftNtpEnabled = signal(false);
-  const draftNtpServer = signal("time.apple.com");
-  const draftNtpPort = signal("123");
-  const draftNtpExtra = signal<Record<string, unknown>>({});
-  const draftCertStore = signal("system");
-  const draftCertExtra = signal<Record<string, unknown>>({});
-  const draftCacheEnabled = signal(true);
-  const draftCachePath = signal("");
-  const draftCacheExtra = signal<Record<string, unknown>>({});
-  const draftInfraCounts = signal<{
-    httpClients: Record<string, unknown>[];
-    certProviders: Record<string, unknown>[];
-    netNamespaces: Record<string, unknown>[];
-    services: Record<string, unknown>[];
-    experimentalExtra: Record<string, unknown>;
-  }>({
-    httpClients: [],
-    certProviders: [],
-    netNamespaces: [],
-    services: [],
-    experimentalExtra: {},
-  });
-
-  // --- Patch drafts ---
-  const draftPatchMergeText = signal("{}");
-  const draftPatchOps = signal<ArrayPatchOpDraft[]>([]);
+  const session = getModulesDraftSession(store);
+  const {
+    activeKind,
+    selectedModuleId,
+    editorMode,
+    showNewForm,
+    openingEditor,
+    pendingSwitch,
+    rawCommentsWarning,
+    cleanStructuredSig,
+    cleanRawJsonc,
+    rawLoadedForKey,
+    rawOrigin,
+    lastRawSyncedStructuredSig,
+    newModId,
+    newModName,
+    newModNotes,
+    draftName,
+    draftNotes,
+    editorError,
+    rawJsonc,
+    rawError,
+    checkingProfile,
+    quickCheckResult,
+    draftInbounds,
+    draftProxyEnabled,
+    draftProxyHost,
+    draftProxyPort,
+    draftProxyBypassText,
+    draftGroups,
+    draftDetours,
+    draftExtraOutbounds,
+    draftExtraEndpoints,
+    draftRouteRules,
+    draftRuleSets,
+    draftFinalOutbound,
+    draftRouteOptions,
+    newRsTag,
+    newRsType,
+    newRsFormat,
+    newRsLocation,
+    newRsHttpClient,
+    draftDnsServers,
+    draftDnsRules,
+    draftFinalServer,
+    draftDnsOptions,
+    newDnsTag,
+    newDnsType,
+    newDnsServer,
+    newDnsDetour,
+    draftLogLevel,
+    draftLogTimestamp,
+    draftLogExtra,
+    draftNtpEnabled,
+    draftNtpServer,
+    draftNtpPort,
+    draftNtpExtra,
+    draftCertStore,
+    draftCertExtra,
+    draftCacheEnabled,
+    draftCachePath,
+    draftCacheExtra,
+    draftInfraCounts,
+    draftPatchMergeText,
+    draftPatchOps,
+  } = session;
 
   const modulesForKind = computed(() =>
     store.modules().filter((m) => m.kind === activeKind()),
@@ -576,9 +574,69 @@ export function ModulesScreen(props: { store: AppStore }) {
     return store.modules().find((m) => m.kind === kind && m.id === id) ?? null;
   });
 
-  function loadStructuredDraft(mod: ModuleRecord) {
-    editorError.set(null);
-    rawError.set(null);
+  function computeStructuredSignature(): string {
+    return JSON.stringify([
+      activeKind(),
+      selectedModuleId(),
+      draftName(),
+      draftNotes(),
+      draftInbounds(),
+      draftProxyEnabled(),
+      draftProxyHost(),
+      draftProxyPort(),
+      draftProxyBypassText(),
+      draftGroups(),
+      draftDetours(),
+      draftExtraOutbounds(),
+      draftExtraEndpoints(),
+      draftRouteRules(),
+      draftRuleSets(),
+      draftFinalOutbound(),
+      draftRouteOptions(),
+      draftDnsServers(),
+      draftDnsRules(),
+      draftFinalServer(),
+      draftDnsOptions(),
+      draftLogLevel(),
+      draftLogTimestamp(),
+      draftLogExtra(),
+      draftNtpEnabled(),
+      draftNtpServer(),
+      draftNtpPort(),
+      draftNtpExtra(),
+      draftCertStore(),
+      draftCertExtra(),
+      draftCacheEnabled(),
+      draftCachePath(),
+      draftCacheExtra(),
+      draftInfraCounts(),
+      draftPatchMergeText(),
+      draftPatchOps(),
+    ]);
+  }
+
+  const structuredDirty = computed(() => {
+    if (!selectedModule()) return false;
+    return computeStructuredSignature() !== cleanStructuredSig();
+  });
+
+  const rawDirty = computed(() => {
+    const cur = selectedModule();
+    if (!cur) return false;
+    const key = `${cur.kind}/${cur.id}`;
+    if (rawLoadedForKey() !== key) return false;
+    return rawJsonc() !== cleanRawJsonc();
+  });
+
+  const isDirty = computed(() => {
+    if (!selectedModule()) return false;
+    if (editorMode() === "raw") {
+      return rawDirty() || structuredDirty();
+    }
+    return structuredDirty() || (rawOrigin() === "user_raw" && rawDirty());
+  });
+
+  function applyModuleToStructuredSignals(mod: ModuleRecord) {
     draftName.set(mod.name);
     draftNotes.set(mod.notes ?? "");
 
@@ -693,25 +751,62 @@ export function ModulesScreen(props: { store: AppStore }) {
     }
   }
 
+  function readDiskRawSafe(kind: ModuleKind, id: string): string | null {
+    try {
+      return store.readModuleRaw(kind, id);
+    } catch {
+      return null;
+    }
+  }
+
   function loadRawFromDisk(kind: ModuleKind, id: string) {
     rawError.set(null);
+    rawCommentsWarning.set(null);
     try {
-      rawJsonc.set(store.readModuleRaw(kind, id));
+      const diskText = store.readModuleRaw(kind, id);
+      rawJsonc.set(diskText);
+      cleanRawJsonc.set(diskText);
+      rawLoadedForKey.set(`${kind}/${id}`);
+      rawOrigin.set("clean");
+      lastRawSyncedStructuredSig.set("");
     } catch (e) {
       rawError.set(String(e));
     }
   }
 
-  function selectModule(mod: ModuleRecord) {
+  function loadCleanModule(mod: ModuleRecord, syncRawBuffer: boolean) {
+    editorError.set(null);
+    rawError.set(null);
+    rawCommentsWarning.set(null);
+    pendingSwitch.set(null);
     selectedModuleId.set(mod.id);
-    loadStructuredDraft(mod);
-    if (editorMode() === "raw") {
+    applyModuleToStructuredSignals(mod);
+    cleanStructuredSig.set(computeStructuredSignature());
+    lastRawSyncedStructuredSig.set("");
+
+    if (syncRawBuffer) {
       loadRawFromDisk(mod.kind, mod.id);
+    } else {
+      rawJsonc.set("");
+      cleanRawJsonc.set("");
+      rawLoadedForKey.set("");
+      rawOrigin.set("clean");
     }
+  }
+
+  function selectModuleImmediate(mod: ModuleRecord) {
+    loadCleanModule(mod, editorMode() === "raw");
   }
 
   function resetModuleDrafts() {
     selectedModuleId.set("");
+    pendingSwitch.set(null);
+    rawCommentsWarning.set(null);
+    cleanStructuredSig.set("");
+    cleanRawJsonc.set("");
+    rawLoadedForKey.set("");
+    rawOrigin.set("clean");
+    lastRawSyncedStructuredSig.set("");
     draftName.set("");
     draftNotes.set("");
     editorError.set(null);
@@ -757,69 +852,82 @@ export function ModulesScreen(props: { store: AppStore }) {
     draftPatchOps.set([]);
   }
 
-  function switchKind(kind: ModuleKind) {
+  function switchKindImmediate(kind: ModuleKind) {
     activeKind.set(kind);
     showNewForm.set(false);
+    pendingSwitch.set(null);
     editorError.set(null);
     rawError.set(null);
+    rawCommentsWarning.set(null);
     const list = store.modules().filter((m) => m.kind === kind);
     if (list.length > 0) {
-      selectModule(list[0]!);
+      selectModuleImmediate(list[0]!);
     } else {
       resetModuleDrafts();
     }
   }
 
-  function switchEditorMode(mode: "structured" | "raw") {
-    editorMode.set(mode);
-    const cur = selectedModule();
-    if (!cur) return;
-    if (mode === "raw") {
-      loadRawFromDisk(cur.kind, cur.id);
-    } else {
-      loadStructuredDraft(cur);
-    }
-  }
-
-  const initialMods = modulesForKind();
-  if (initialMods.length > 0) {
-    selectModule(initialMods[0]!);
-  }
-
-  function handleCreateModule() {
-    const id = newModId().trim();
-    const name = newModName().trim() || id;
-    if (!id) {
-      editorError.set("Module ID is required.");
+  function requestSelectModule(mod: ModuleRecord) {
+    if (mod.kind === activeKind() && mod.id === selectedModuleId()) {
+      pendingSwitch.set(null);
       return;
     }
-    try {
-      const mod = createDefaultModule(activeKind(), id, name, newModNotes().trim() || null);
-      store.saveModule(mod);
-      newModId.set("");
-      newModName.set("");
-      newModNotes.set("");
+    if (isDirty()) {
+      pendingSwitch.set({ type: "select_module", mod });
+      return;
+    }
+    selectModuleImmediate(mod);
+  }
+
+  function requestSwitchKind(kind: ModuleKind) {
+    if (kind === activeKind()) {
+      pendingSwitch.set(null);
+      return;
+    }
+    if (isDirty()) {
+      pendingSwitch.set({ type: "switch_kind", kind });
+      return;
+    }
+    switchKindImmediate(kind);
+  }
+
+  function requestToggleNewForm() {
+    if (showNewForm()) {
       showNewForm.set(false);
-      selectModule(mod);
-    } catch (e) {
-      editorError.set(String(e));
-      store.showError(String(e));
+      pendingSwitch.set(null);
+      return;
+    }
+    if (isDirty()) {
+      pendingSwitch.set({ type: "open_new_form" });
+      return;
+    }
+    showNewForm.set(true);
+  }
+
+  function executePendingSwitch(target: ModulesPendingSwitch) {
+    pendingSwitch.set(null);
+    if (target.type === "select_module") {
+      selectModuleImmediate(target.mod);
+    } else if (target.type === "switch_kind") {
+      switchKindImmediate(target.kind);
+    } else {
+      showNewForm.set(true);
     }
   }
 
-  function handleDeleteSelected() {
-    const cur = selectedModule();
-    if (!cur) return;
-    try {
-      store.deleteModule(cur.kind, cur.id);
-      const remaining = store.modules().filter((m) => m.kind === activeKind());
-      if (remaining.length > 0) {
-        selectModule(remaining[0]!);
-      } else {
-        resetModuleDrafts();
-      }
-    } catch (e) {
-      store.showError(String(e));
+  // Initialize once per AppStore session; preserve active drafts across tab switches & modals (F-3).
+  if (!session.initialized) {
+    session.initialized = true;
+    const initialMods = modulesForKind();
+    if (initialMods.length > 0) {
+      selectModuleImmediate(initialMods[0]!);
+    }
+  } else if (!selectedModule() && !showNewForm()) {
+    const fallbackMods = modulesForKind();
+    if (fallbackMods.length > 0) {
+      selectModuleImmediate(fallbackMods[0]!);
+    } else if (selectedModuleId()) {
+      resetModuleDrafts();
     }
   }
 
@@ -998,18 +1106,14 @@ export function ModulesScreen(props: { store: AppStore }) {
         const mergeRaw = draftPatchMergeText().trim();
         let mergeObj: Record<string, unknown> | null = null;
         if (mergeRaw.length > 0 && mergeRaw !== "null") {
-          const parsed: unknown = JSON.parse(mergeRaw);
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            throw new Error("Patch merge must be a JSON object.");
-          }
-          mergeObj = parsed as Record<string, unknown>;
+          mergeObj = parseJsoncObject(mergeRaw, "Patch merge must be a JSON object.");
         }
         const arrayOps: ArrayPatchOp[] = draftPatchOps().map((op, idx) => {
           const ptr = op.pointer.trim();
           if (!ptr.startsWith("/")) {
             throw new Error(`Array patch #${idx + 1} pointer must start with "/".`);
           }
-          const parsedItems: unknown = JSON.parse(op.itemsText.trim() || "[]");
+          const parsedItems = parseJsoncValue(op.itemsText.trim() || "[]");
           if (!Array.isArray(parsedItems)) {
             throw new Error(`Array patch #${idx + 1} items must be a JSON array.`);
           }
@@ -1028,56 +1132,224 @@ export function ModulesScreen(props: { store: AppStore }) {
     }
   }
 
-  function handleSaveStructured() {
+  /**
+   * Bidirectional in-memory conversion between Structured and Raw JSONC modes (F-3).
+   * Never overwrites unsaved edits from stale disk content; blocks mode transition
+   * with a visible error if the active buffer cannot currently be converted cleanly.
+   */
+  function switchEditorMode(mode: "structured" | "raw") {
+    if (editorMode() === mode) return;
     const cur = selectedModule();
-    if (!cur) return;
-    editorError.set(null);
-    try {
-      const next = buildStructuredModule(cur);
-      store.saveModule(next);
-      loadStructuredDraft(next);
-    } catch (e) {
-      editorError.set(String(e));
-      store.showError(String(e));
+    if (!cur) {
+      editorMode.set(mode);
+      return;
     }
-  }
 
-  function handleSaveRaw() {
-    const cur = selectedModule();
-    if (!cur) return;
+    const key = `${cur.kind}/${cur.id}`;
+
+    if (mode === "raw") {
+      editorError.set(null);
+      rawError.set(null);
+
+      // If no unsaved edits exist anywhere, load verbatim JSONC (preserving disk comments).
+      if (!isDirty()) {
+        loadRawFromDisk(cur.kind, cur.id);
+        editorMode.set("raw");
+        return;
+      }
+
+      // If raw JSONC was edited, converted to Structured, and no further structured
+      // changes were made, keep the user's raw JSONC text (including unsaved comments) intact.
+      if (
+        rawLoadedForKey() === key &&
+        lastRawSyncedStructuredSig() !== "" &&
+        computeStructuredSignature() === lastRawSyncedStructuredSig()
+      ) {
+        editorMode.set("raw");
+        return;
+      }
+
+      // Otherwise convert current in-memory Structured draft -> formatted JSON.
+      try {
+        const built = buildStructuredModule(cur);
+        const diskBaseline =
+          rawLoadedForKey() === key
+            ? cleanRawJsonc()
+            : (readDiskRawSafe(cur.kind, cur.id) ?? `${JSON.stringify(cur, null, 2)}\n`);
+        cleanRawJsonc.set(diskBaseline);
+        rawLoadedForKey.set(key);
+        const formatted = `${JSON.stringify(built, null, 2)}\n`;
+        rawJsonc.set(formatted);
+        rawOrigin.set("from_structured");
+        lastRawSyncedStructuredSig.set(computeStructuredSignature());
+        rawCommentsWarning.set(
+          hasJsoncComments(diskBaseline)
+            ? "Note: Converted unsaved Structured edits into JSON. Saving Raw JSONC will replace comments from the file on disk (use Reload from Disk to restore original comments)."
+            : null,
+        );
+        editorMode.set("raw");
+      } catch (e) {
+        editorError.set(String(e));
+        store.showError(String(e));
+      }
+      return;
+    }
+
+    // Switching Raw JSONC -> Structured
     rawError.set(null);
+    editorError.set(null);
+
+    if (rawLoadedForKey() !== key || !rawDirty()) {
+      if (!structuredDirty()) {
+        applyModuleToStructuredSignals(cur);
+        cleanStructuredSig.set(computeStructuredSignature());
+      }
+      rawCommentsWarning.set(null);
+      editorMode.set("structured");
+      return;
+    }
+
     try {
-      const updated = store.writeModuleRaw(cur.kind, cur.id, rawJsonc());
-      loadStructuredDraft(updated);
+      const parsedMod = parseRawModuleJsonc(rawJsonc(), cur.kind, cur.id);
+      applyModuleToStructuredSignals(parsedMod);
+      lastRawSyncedStructuredSig.set(computeStructuredSignature());
+      rawCommentsWarning.set(
+        hasJsoncComments(rawJsonc())
+          ? "Note: Unsaved JSONC comments remain in the Raw JSONC buffer until edited here. Saving from Structured mode writes canonical JSON (switch back to Raw JSONC before saving to preserve comments)."
+          : null,
+      );
+      editorMode.set("structured");
     } catch (e) {
       rawError.set(String(e));
       store.showError(String(e));
     }
   }
 
+  function handleCreateModule() {
+    const id = newModId().trim();
+    const name = newModName().trim() || id;
+    if (!id) {
+      editorError.set("Module ID is required.");
+      return;
+    }
+    try {
+      const mod = createDefaultModule(activeKind(), id, name, newModNotes().trim() || null);
+      store.saveModule(mod);
+      newModId.set("");
+      newModName.set("");
+      newModNotes.set("");
+      showNewForm.set(false);
+      selectModuleImmediate(mod);
+    } catch (e) {
+      editorError.set(String(e));
+      store.showError(String(e));
+    }
+  }
+
+  function handleDeleteSelected() {
+    const cur = selectedModule();
+    if (!cur) return;
+    try {
+      store.deleteModule(cur.kind, cur.id);
+      const remaining = store.modules().filter((m) => m.kind === activeKind());
+      if (remaining.length > 0) {
+        selectModuleImmediate(remaining[0]!);
+      } else {
+        resetModuleDrafts();
+      }
+    } catch (e) {
+      store.showError(String(e));
+    }
+  }
+
+  function handleSaveStructured(): boolean {
+    const cur = selectedModule();
+    if (!cur) return false;
+    editorError.set(null);
+    try {
+      const next = buildStructuredModule(cur);
+      store.saveModule(next);
+      loadCleanModule(next, true);
+      return true;
+    } catch (e) {
+      editorError.set(String(e));
+      store.showError(String(e));
+      return false;
+    }
+  }
+
+  function handleSaveRaw(): boolean {
+    const cur = selectedModule();
+    if (!cur) return false;
+    rawError.set(null);
+    try {
+      const updated = store.writeModuleRaw(cur.kind, cur.id, rawJsonc());
+      loadCleanModule(updated, true);
+      return true;
+    } catch (e) {
+      rawError.set(String(e));
+      store.showError(String(e));
+      return false;
+    }
+  }
+
+  function saveCurrentModuleDraft(): boolean {
+    return editorMode() === "structured" ? handleSaveStructured() : handleSaveRaw();
+  }
+
+  function handleReloadRawFromDisk() {
+    const cur = selectedModule();
+    if (!cur) return;
+    loadCleanModule(cur, true);
+  }
+
   async function handleOpenExternalEditor() {
+    if (!canUseExternalEditor) {
+      switchEditorMode("raw");
+      store.showNotice(
+        "External TTY $EDITOR is disabled in TUI mode; switched to built-in Raw JSONC editor.",
+      );
+      return;
+    }
+    if (openingEditor()) return;
+
     const cur = selectedModule();
     if (!cur) return;
     const targetKind = cur.kind;
     const targetId = cur.id;
     editorError.set(null);
     rawError.set(null);
+
+    // Validate & persist any unsaved draft before spawning $EDITOR so changes are never discarded (F-1).
+    if (isDirty()) {
+      const saved = saveCurrentModuleDraft();
+      if (!saved) return;
+    }
+
+    openingEditor.set(true);
     try {
       const updated = await store.openModuleInEditor(targetKind, targetId);
       if (activeKind() !== targetKind || selectedModuleId() !== targetId) return;
-      loadStructuredDraft(updated);
-      if (editorMode() === "raw") {
-        loadRawFromDisk(updated.kind, updated.id);
-      }
+      loadCleanModule(updated, true);
     } catch (e) {
       if (activeKind() === targetKind && selectedModuleId() === targetId) {
         editorError.set(String(e));
       }
       store.showError(String(e));
+    } finally {
+      openingEditor.set(false);
     }
   }
 
   async function handleCheckActiveProfile() {
+    if (checkingProfile()) return;
+
+    // Validate & persist any dirty Module draft first so check evaluates current edits (F-2).
+    if (selectedModule() && isDirty()) {
+      const saved = saveCurrentModuleDraft();
+      if (!saved) return;
+    }
+
     const activeId = store.settings().active_profile_id;
     const targetProfileId =
       (activeId && store.profiles().some((p) => p.id === activeId) ? activeId : "") ||
@@ -1163,7 +1435,9 @@ export function ModulesScreen(props: { store: AppStore }) {
     const actions = isDns ? ALL_DNS_ACTIONS : ALL_ROUTE_ACTIONS;
     const quickKeys = isDns ? DNS_QUICK_CONDITION_KEYS : ROUTE_QUICK_CONDITION_KEYS;
     const isNonFinal = (action: string) =>
-      isDns ? action === "evaluate" : action === "sniff" || action === "resolve" || action === "route-options";
+      isDns
+        ? action === "evaluate"
+        : action === "sniff" || action === "resolve" || action === "route-options";
 
     const updateRule = (idx: number, updater: (prev: PipelineRuleDraft) => PipelineRuleDraft) => {
       rulesSignal.set(rulesSignal().map((r, i) => (i === idx ? updater(r) : r)));
@@ -1173,7 +1447,10 @@ export function ModulesScreen(props: { store: AppStore }) {
       const next: PipelineRuleDraft = {
         action,
         outbound: !isDns && action === "route" ? draftFinalOutbound() || "proxy" : "",
-        server: isDns && (action === "route" || action === "evaluate") ? draftFinalServer() || "remote" : "",
+        server:
+          isDns && (action === "route" || action === "evaluate")
+            ? draftFinalServer() || "remote"
+            : "",
         method: action === "reject" ? "default" : "",
         conditions: [],
         newCondKey: "domain_suffix",
@@ -1322,11 +1599,19 @@ export function ModulesScreen(props: { store: AppStore }) {
                   </View>
                 </View>
 
-                <If when={!isDns && rule().action === "route"}>
+                <If when={!isDns && (rule().action === "route" || rule().action === "bypass")}>
                   <FieldInput
-                    label="Target Outbound Tag"
+                    label={
+                      rule().action === "bypass"
+                        ? "Target Outbound Tag (optional for scoped bypass)"
+                        : "Target Outbound Tag"
+                    }
                     value={rule().outbound}
-                    placeholder="e.g. proxy, direct"
+                    placeholder={
+                      rule().action === "bypass"
+                        ? "Optional outbound tag (empty = global bypass)"
+                        : "e.g. proxy, direct"
+                    }
                     onChange={(v) =>
                       updateRule(idx(), (prev) => ({ ...prev, outbound: v }))
                     }
@@ -1362,7 +1647,11 @@ export function ModulesScreen(props: { store: AppStore }) {
                     </Text>
                     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
                       <Each
-                        of={isDns ? (["default", "drop"] as const) : (["default", "drop", "reply"] as const)}
+                        of={
+                          isDns
+                            ? (["default", "drop"] as const)
+                            : (["default", "drop", "reply"] as const)
+                        }
                         key={(m) => m}
                       >
                         {(m) => (
@@ -1384,54 +1673,62 @@ export function ModulesScreen(props: { store: AppStore }) {
                     {`Conditions (${rule().conditions.length})`}
                   </Text>
                   <Each of={rule().conditions} key="index">
-                    {(cond, cIdx) => (
-                      <View
-                        style={{
-                          flexDirection: terminal ? "column" : "row",
-                          alignItems: terminal ? "stretch" : "flex-end",
-                          gap: 6,
-                        }}
-                      >
-                        <View style={{ width: terminal ? "100%" : 170 }}>
-                          <FieldInput
-                            label="Key"
-                            value={cond().key}
-                            onChange={(v) =>
+                    {(cond, cIdx) => {
+                      const isLineRegex = () => Boolean(LINE_LIST_CONDITION_KEYS[cond().key.trim()]);
+                      return (
+                        <View
+                          style={{
+                            flexDirection: terminal ? "column" : "row",
+                            alignItems: terminal ? "stretch" : "flex-end",
+                            gap: 6,
+                          }}
+                        >
+                          <View style={{ width: terminal ? "100%" : 170 }}>
+                            <FieldInput
+                              label="Key"
+                              value={cond().key}
+                              onChange={(v) =>
+                                updateRule(idx(), (prev) => ({
+                                  ...prev,
+                                  conditions: prev.conditions.map((c, j) =>
+                                    j === cIdx() ? { ...c, key: v } : c,
+                                  ),
+                                }))
+                              }
+                            />
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <FieldInput
+                              label={
+                                isLineRegex()
+                                  ? "Regex(es) (one per line; commas preserved)"
+                                  : "Value (scalar, CSV, or JSON)"
+                              }
+                              value={cond().valueText}
+                              multiline={isLineRegex()}
+                              onChange={(v) =>
+                                updateRule(idx(), (prev) => ({
+                                  ...prev,
+                                  conditions: prev.conditions.map((c, j) =>
+                                    j === cIdx() ? { ...c, valueText: v } : c,
+                                  ),
+                                }))
+                              }
+                            />
+                          </View>
+                          <ActionButton
+                            label="Remove"
+                            variant="ghost"
+                            onPress={() =>
                               updateRule(idx(), (prev) => ({
                                 ...prev,
-                                conditions: prev.conditions.map((c, j) =>
-                                  j === cIdx() ? { ...c, key: v } : c,
-                                ),
+                                conditions: prev.conditions.filter((_, j) => j !== cIdx()),
                               }))
                             }
                           />
                         </View>
-                        <View style={{ flex: 1 }}>
-                          <FieldInput
-                            label="Value (scalar, CSV, or JSON)"
-                            value={cond().valueText}
-                            onChange={(v) =>
-                              updateRule(idx(), (prev) => ({
-                                ...prev,
-                                conditions: prev.conditions.map((c, j) =>
-                                  j === cIdx() ? { ...c, valueText: v } : c,
-                                ),
-                              }))
-                            }
-                          />
-                        </View>
-                        <ActionButton
-                          label="Remove"
-                          variant="ghost"
-                          onPress={() =>
-                            updateRule(idx(), (prev) => ({
-                              ...prev,
-                              conditions: prev.conditions.filter((_, j) => j !== cIdx()),
-                            }))
-                          }
-                        />
-                      </View>
-                    )}
+                      );
+                    }}
                   </Each>
 
                   <View
@@ -1477,9 +1774,18 @@ export function ModulesScreen(props: { store: AppStore }) {
                       </View>
                       <View style={{ flex: 1 }}>
                         <FieldInput
-                          label="Condition Value"
+                          label={
+                            LINE_LIST_CONDITION_KEYS[rule().newCondKey.trim()]
+                              ? "Condition Value (one regex per line)"
+                              : "Condition Value"
+                          }
                           value={rule().newCondValue}
-                          placeholder='e.g. .cn, .local or ["a","b"] or true'
+                          placeholder={
+                            LINE_LIST_CONDITION_KEYS[rule().newCondKey.trim()]
+                              ? "e.g. ^([a-z0-9-]+\\.){1,3}example\\.com$"
+                              : 'e.g. .cn, .local or ["a","b"] or true'
+                          }
+                          multiline={Boolean(LINE_LIST_CONDITION_KEYS[rule().newCondKey.trim()])}
                           onChange={(v) =>
                             updateRule(idx(), (prev) => ({ ...prev, newCondValue: v }))
                           }
@@ -1523,7 +1829,7 @@ export function ModulesScreen(props: { store: AppStore }) {
             <ChipButton
               label={label()}
               active={activeKind() === kind()}
-              onPress={() => switchKind(kind())}
+              onPress={() => requestSwitchKind(kind())}
               testId={`tab-module-kind-${kind()}`}
             />
           );
@@ -1540,7 +1846,7 @@ export function ModulesScreen(props: { store: AppStore }) {
         <ActionButton
           label={showNewForm() ? "Close" : "+ New Module"}
           variant="primary"
-          onPress={() => showNewForm.set(!showNewForm())}
+          onPress={requestToggleNewForm}
           testId="btn-new-module"
         />
       }
@@ -1611,10 +1917,22 @@ export function ModulesScreen(props: { store: AppStore }) {
                   cursor: "pointer",
                   minWidth: terminal ? 140 : undefined,
                 }}
-                onPress={() => selectModule(mod())}
+                onPress={() => requestSelectModule(mod())}
                 testID={`module-item-${mod().kind}-${mod().id}`}
               >
-                <Text class="text-foreground font-semibold">{mod().name}</Text>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
+                >
+                  <Text class="text-foreground font-semibold">{mod().name}</Text>
+                  <If when={isSelected() && isDirty()}>
+                    <StatusBadge label="Unsaved" tone="warn" />
+                  </If>
+                </View>
                 <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
                   {mod().id}
                 </Text>
@@ -1634,70 +1952,274 @@ export function ModulesScreen(props: { store: AppStore }) {
 
   function renderStructuredBody() {
     return (
-    <View style={{ gap: 12 }}>
-      <View style={{ flexDirection: terminal ? "column" : "row", gap: 10 }}>
-        <View style={{ flex: 1 }}>
-          <FieldInput
-            label="Module Name"
-            value={draftName()}
-            onChange={(v) => draftName.set(v)}
-            testId="input-module-name"
-          />
-        </View>
-        <View style={{ flex: 1 }}>
-          <FieldInput
-            label="Notes"
-            value={draftNotes()}
-            placeholder="Optional notes"
-            onChange={(v) => draftNotes.set(v)}
-          />
-        </View>
-      </View>
+      <View style={{ gap: 12 }}>
+        <If when={rawCommentsWarning()}>
+          {(warnText) => (
+            <View
+              class="bg-muted/40 border border-border rounded"
+              style={{ padding: 8 }}
+            >
+              <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                {warnText()}
+              </Text>
+            </View>
+          )}
+        </If>
 
-      {/* ==================== INGRESS ==================== */}
-      <If when={activeKind() === "ingress"}>
-        <View style={{ gap: 12 }}>
-          <View style={{ gap: 6 }}>
-            <Text class="text-foreground font-semibold">Quick-Add Inbound Presets</Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              <ActionButton
-                label="+ Mixed 7890"
-                variant="secondary"
-                onPress={() => addInboundPreset("mixed")}
-                testId="btn-preset-mixed"
+        <View style={{ flexDirection: terminal ? "column" : "row", gap: 10 }}>
+          <View style={{ flex: 1 }}>
+            <FieldInput
+              label="Module Name"
+              value={draftName()}
+              onChange={(v) => draftName.set(v)}
+              testId="input-module-name"
+            />
+          </View>
+          <View style={{ flex: 1 }}>
+            <FieldInput
+              label="Notes"
+              value={draftNotes()}
+              placeholder="Optional notes"
+              onChange={(v) => draftNotes.set(v)}
+            />
+          </View>
+        </View>
+
+        {/* ==================== INGRESS ==================== */}
+        <If when={activeKind() === "ingress"}>
+          <View style={{ gap: 12 }}>
+            <View style={{ gap: 6 }}>
+              <Text class="text-foreground font-semibold">Quick-Add Inbound Presets</Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <ActionButton
+                  label="+ Mixed 7890"
+                  variant="secondary"
+                  onPress={() => addInboundPreset("mixed")}
+                  testId="btn-preset-mixed"
+                />
+                <ActionButton
+                  label="+ SOCKS 1080"
+                  variant="secondary"
+                  onPress={() => addInboundPreset("socks")}
+                />
+                <ActionButton
+                  label="+ HTTP 8080"
+                  variant="secondary"
+                  onPress={() => addInboundPreset("http")}
+                />
+                <ActionButton
+                  label="+ TUN"
+                  variant="secondary"
+                  onPress={() => addInboundPreset("tun")}
+                  testId="btn-preset-tun"
+                />
+              </View>
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text class="text-foreground font-semibold">
+                {`Inbounds (${draftInbounds().length})`}
+              </Text>
+              <Each of={draftInbounds()} key="index">
+                {(ib, idx) => {
+                  const ty = () => String(ib().type ?? "unknown");
+                  const isTun = () => ty() === "tun";
+                  const updateInbound = (patch: Record<string, unknown>) => {
+                    draftInbounds.set(
+                      draftInbounds().map((item, i) =>
+                        i === idx() ? { ...item, ...patch } : item,
+                      ),
+                    );
+                  };
+                  return (
+                    <View
+                      class="border border-border rounded bg-card"
+                      style={{ padding: terminal ? 6 : 10, gap: 8 }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          flexWrap: "wrap",
+                          gap: 6,
+                        }}
+                      >
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <StatusBadge label={ty()} tone={isTun() ? "warn" : "accent"} />
+                          <Text class="text-foreground font-semibold">
+                            {String(ib().tag ?? "(untagged)")}
+                          </Text>
+                        </View>
+                        <ActionButton
+                          label="Remove"
+                          variant="danger"
+                          onPress={() =>
+                            draftInbounds.set(draftInbounds().filter((_, i) => i !== idx()))
+                          }
+                        />
+                      </View>
+
+                      <If
+                        when={isTun()}
+                        else={
+                          <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
+                            <View style={{ flex: 1 }}>
+                              <FieldInput
+                                label="Tag"
+                                value={String(ib().tag ?? "")}
+                                onChange={(v) => updateInbound({ tag: v })}
+                              />
+                            </View>
+                            <View style={{ flex: 1 }}>
+                              <FieldInput
+                                label="Listen"
+                                value={String(ib().listen ?? "127.0.0.1")}
+                                onChange={(v) => updateInbound({ listen: v })}
+                              />
+                            </View>
+                            <View style={{ width: terminal ? "100%" : 120 }}>
+                              <FieldInput
+                                label="Port"
+                                value={String(ib().listen_port ?? "")}
+                                onChange={(v) => {
+                                  const trimmed = v.trim();
+                                  const n = /^\d+$/.test(trimmed)
+                                    ? Number.parseInt(trimmed, 10)
+                                    : Number.NaN;
+                                  updateInbound({
+                                    listen_port: Number.isInteger(n) ? n : v,
+                                  });
+                                }}
+                              />
+                            </View>
+                          </View>
+                        }
+                      >
+                        <View style={{ gap: 8 }}>
+                          <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
+                            <View style={{ flex: 1 }}>
+                              <FieldInput
+                                label="Tag"
+                                value={String(ib().tag ?? "tun-in")}
+                                onChange={(v) => updateInbound({ tag: v })}
+                              />
+                            </View>
+                            <View style={{ flex: 1 }}>
+                              <FieldInput
+                                label="Interface Name"
+                                value={String(ib().interface_name ?? "sbx0")}
+                                onChange={(v) => updateInbound({ interface_name: v })}
+                              />
+                            </View>
+                          </View>
+                          <FieldInput
+                            label="TUN Addresses (CSV, sing-box >= 1.14 unified `address`)"
+                            value={
+                              Array.isArray(ib().address)
+                                ? (ib().address as unknown[]).map(String).join(", ")
+                                : ""
+                            }
+                            onChange={(v) => updateInbound({ address: splitCsv(v) })}
+                          />
+                          <FieldSwitch
+                            label="Auto Route"
+                            checked={ib().auto_route !== false}
+                            onChange={(checked) => updateInbound({ auto_route: checked })}
+                          />
+                        </View>
+                      </If>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+
+            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+              <Text class="text-foreground font-semibold">System Proxy Intent</Text>
+              <FieldSwitch
+                label="Enable OS System Proxy on Start / Reload"
+                checked={draftProxyEnabled()}
+                onChange={(checked) => draftProxyEnabled.set(checked)}
               />
-              <ActionButton
-                label="+ SOCKS 1080"
-                variant="secondary"
-                onPress={() => addInboundPreset("socks")}
-              />
-              <ActionButton
-                label="+ HTTP 8080"
-                variant="secondary"
-                onPress={() => addInboundPreset("http")}
-              />
-              <ActionButton
-                label="+ TUN"
-                variant="secondary"
-                onPress={() => addInboundPreset("tun")}
-                testId="btn-preset-tun"
+              <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
+                <View style={{ flex: 1 }}>
+                  <FieldInput
+                    label="Host"
+                    value={draftProxyHost()}
+                    onChange={(v) => draftProxyHost.set(v)}
+                  />
+                </View>
+                <View style={{ width: terminal ? "100%" : 130 }}>
+                  <FieldInput
+                    label="Port"
+                    value={draftProxyPort()}
+                    onChange={(v) => draftProxyPort.set(v)}
+                  />
+                </View>
+              </View>
+              <FieldInput
+                label="Bypass Domains (comma-separated)"
+                value={draftProxyBypassText()}
+                onChange={(v) => draftProxyBypassText.set(v)}
               />
             </View>
           </View>
+        </If>
 
-          <View style={{ gap: 6 }}>
-            <Text class="text-foreground font-semibold">
-              {`Inbounds (${draftInbounds().length})`}
-            </Text>
-            <Each of={draftInbounds()} key="index">
-              {(ib, idx) => {
-                const ty = () => String(ib().type ?? "unknown");
-                const isTun = () => ty() === "tun";
-                const updateInbound = (patch: Record<string, unknown>) => {
-                  draftInbounds.set(
-                    draftInbounds().map((item, i) =>
-                      i === idx() ? { ...item, ...patch } : item,
-                    ),
+        {/* ==================== GROUPS ==================== */}
+        <If when={activeKind() === "groups"}>
+          <View style={{ gap: 12 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 6,
+              }}
+            >
+              <Text class="text-foreground font-semibold">
+                {`Group Specs (${draftGroups().length})`}
+              </Text>
+              <ActionButton
+                label="+ Add Group"
+                variant="primary"
+                onPress={() =>
+                  draftGroups.set([
+                    ...draftGroups(),
+                    {
+                      tag: `group-${draftGroups().length + 1}`,
+                      kind: "selector",
+                      explicitMembersText: "direct",
+                      filters: [
+                        {
+                          sources: [],
+                          outboundTypesText: "",
+                          includeRegex: "",
+                          excludeRegex: "",
+                          includeEndpoints: true,
+                        },
+                      ],
+                      defaultTag: "",
+                      emptyFallback: "direct",
+                      url: "",
+                      interval: "",
+                      toleranceText: "",
+                      idleTimeout: "",
+                      interruptExistConnections: null,
+                    },
+                  ])
+                }
+                testId="btn-add-group-spec"
+              />
+            </View>
+
+            <Each of={draftGroups()} key="index">
+              {(grp, gIdx) => {
+                const updateGroup = (updater: (prev: GroupDraft) => GroupDraft) => {
+                  draftGroups.set(
+                    draftGroups().map((item, i) => (i === gIdx() ? updater(item) : item)),
                   );
                 };
                 return (
@@ -1715,572 +2237,249 @@ export function ModulesScreen(props: { store: AppStore }) {
                       }}
                     >
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        <StatusBadge label={ty()} tone={isTun() ? "warn" : "accent"} />
+                        <StatusBadge
+                          label={grp().kind}
+                          tone={grp().kind === "selector" ? "accent" : "ok"}
+                        />
                         <Text class="text-foreground font-semibold">
-                          {String(ib().tag ?? "(untagged)")}
+                          {grp().tag || "(untagged)"}
                         </Text>
                       </View>
                       <ActionButton
-                        label="Remove"
+                        label="Remove Group"
                         variant="danger"
                         onPress={() =>
-                          draftInbounds.set(draftInbounds().filter((_, i) => i !== idx()))
+                          draftGroups.set(draftGroups().filter((_, i) => i !== gIdx()))
                         }
                       />
                     </View>
 
-                    <If
-                      when={isTun()}
-                      else={
-                        <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                          <View style={{ flex: 1 }}>
-                            <FieldInput
-                              label="Tag"
-                              value={String(ib().tag ?? "")}
-                              onChange={(v) => updateInbound({ tag: v })}
-                            />
-                          </View>
-                          <View style={{ flex: 1 }}>
-                            <FieldInput
-                              label="Listen"
-                              value={String(ib().listen ?? "127.0.0.1")}
-                              onChange={(v) => updateInbound({ listen: v })}
-                            />
-                          </View>
-                          <View style={{ width: terminal ? "100%" : 120 }}>
-                            <FieldInput
-                              label="Port"
-                              value={String(ib().listen_port ?? "")}
-                              onChange={(v) => {
-                                const trimmed = v.trim();
-                                const n = /^\d+$/.test(trimmed)
-                                  ? Number.parseInt(trimmed, 10)
-                                  : Number.NaN;
-                                updateInbound({
-                                  listen_port: Number.isInteger(n) ? n : v,
-                                });
-                              }}
-                            />
-                          </View>
-                        </View>
-                      }
-                    >
-                      <View style={{ gap: 8 }}>
-                        <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                          <View style={{ flex: 1 }}>
-                            <FieldInput
-                              label="Tag"
-                              value={String(ib().tag ?? "tun-in")}
-                              onChange={(v) => updateInbound({ tag: v })}
-                            />
-                          </View>
-                          <View style={{ flex: 1 }}>
-                            <FieldInput
-                              label="Interface Name"
-                              value={String(ib().interface_name ?? "sbx0")}
-                              onChange={(v) => updateInbound({ interface_name: v })}
-                            />
-                          </View>
-                        </View>
+                    <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
+                      <View style={{ flex: 1 }}>
                         <FieldInput
-                          label="TUN Addresses (CSV, sing-box >= 1.14 unified `address`)"
-                          value={
-                            Array.isArray(ib().address)
-                              ? (ib().address as unknown[]).map(String).join(", ")
-                              : ""
-                          }
-                          onChange={(v) => updateInbound({ address: splitCsv(v) })}
+                          label="Group Tag"
+                          value={grp().tag}
+                          onChange={(v) => updateGroup((p) => ({ ...p, tag: v }))}
                         />
-                        <FieldSwitch
-                          label="Auto Route"
-                          checked={ib().auto_route !== false}
-                          onChange={(checked) => updateInbound({ auto_route: checked })}
+                      </View>
+                      <View style={{ gap: 4 }}>
+                        <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                          Kind
+                        </Text>
+                        <View style={{ flexDirection: "row", gap: 6 }}>
+                          <ChipButton
+                            label="selector"
+                            active={grp().kind === "selector"}
+                            onPress={() => updateGroup((p) => ({ ...p, kind: "selector" }))}
+                          />
+                          <ChipButton
+                            label="url_test"
+                            active={grp().kind === "url_test"}
+                            onPress={() => updateGroup((p) => ({ ...p, kind: "url_test" }))}
+                          />
+                        </View>
+                      </View>
+                    </View>
+
+                    <FieldInput
+                      label="Explicit Members (comma-separated tags)"
+                      value={grp().explicitMembersText}
+                      placeholder="e.g. auto, direct"
+                      onChange={(v) => updateGroup((p) => ({ ...p, explicitMembersText: v }))}
+                    />
+
+                    <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
+                      <View style={{ flex: 1 }}>
+                        <FieldInput
+                          label="Default Member"
+                          value={grp().defaultTag}
+                          placeholder="Optional default tag"
+                          onChange={(v) => updateGroup((p) => ({ ...p, defaultTag: v }))}
                         />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <FieldInput
+                          label="Empty Fallback"
+                          value={grp().emptyFallback}
+                          placeholder="e.g. direct"
+                          onChange={(v) => updateGroup((p) => ({ ...p, emptyFallback: v }))}
+                        />
+                      </View>
+                    </View>
+
+                    <If when={grp().kind === "url_test"}>
+                      <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
+                        <View style={{ flex: 2 }}>
+                          <FieldInput
+                            label="Probe URL"
+                            value={grp().url}
+                            placeholder="https://www.gstatic.com/generate_204"
+                            onChange={(v) => updateGroup((p) => ({ ...p, url: v }))}
+                          />
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <FieldInput
+                            label="Interval"
+                            value={grp().interval}
+                            placeholder="3m"
+                            onChange={(v) => updateGroup((p) => ({ ...p, interval: v }))}
+                          />
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <FieldInput
+                            label="Tolerance (ms)"
+                            value={grp().toleranceText}
+                            placeholder="50"
+                            onChange={(v) => updateGroup((p) => ({ ...p, toleranceText: v }))}
+                          />
+                        </View>
                       </View>
                     </If>
-                  </View>
-                );
-              }}
-            </Each>
-          </View>
 
-          <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
-            <Text class="text-foreground font-semibold">System Proxy Intent</Text>
-            <FieldSwitch
-              label="Enable OS System Proxy on Start / Reload"
-              checked={draftProxyEnabled()}
-              onChange={(checked) => draftProxyEnabled.set(checked)}
-            />
-            <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-              <View style={{ flex: 1 }}>
-                <FieldInput
-                  label="Host"
-                  value={draftProxyHost()}
-                  onChange={(v) => draftProxyHost.set(v)}
-                />
-              </View>
-              <View style={{ width: terminal ? "100%" : 130 }}>
-                <FieldInput
-                  label="Port"
-                  value={draftProxyPort()}
-                  onChange={(v) => draftProxyPort.set(v)}
-                />
-              </View>
-            </View>
-            <FieldInput
-              label="Bypass Domains (comma-separated)"
-              value={draftProxyBypassText()}
-              onChange={(v) => draftProxyBypassText.set(v)}
-            />
-          </View>
-        </View>
-      </If>
-
-      {/* ==================== GROUPS ==================== */}
-      <If when={activeKind() === "groups"}>
-        <View style={{ gap: 12 }}>
-          <View
-            style={{
-              flexDirection: "row",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 6,
-            }}
-          >
-            <Text class="text-foreground font-semibold">
-              {`Group Specs (${draftGroups().length})`}
-            </Text>
-            <ActionButton
-              label="+ Add Group"
-              variant="primary"
-              onPress={() =>
-                draftGroups.set([
-                  ...draftGroups(),
-                  {
-                    tag: `group-${draftGroups().length + 1}`,
-                    kind: "selector",
-                    explicitMembersText: "direct",
-                    filters: [
-                      {
-                        sources: [],
-                        outboundTypesText: "",
-                        includeRegex: "",
-                        excludeRegex: "",
-                        includeEndpoints: true,
-                      },
-                    ],
-                    defaultTag: "",
-                    emptyFallback: "direct",
-                    url: "",
-                    interval: "",
-                    toleranceText: "",
-                    idleTimeout: "",
-                    interruptExistConnections: null,
-                  },
-                ])
-              }
-              testId="btn-add-group-spec"
-            />
-          </View>
-
-          <Each of={draftGroups()} key="index">
-            {(grp, gIdx) => {
-              const updateGroup = (updater: (prev: GroupDraft) => GroupDraft) => {
-                draftGroups.set(
-                  draftGroups().map((item, i) => (i === gIdx() ? updater(item) : item)),
-                );
-              };
-              return (
-                <View
-                  class="border border-border rounded bg-card"
-                  style={{ padding: terminal ? 6 : 10, gap: 8 }}
-                >
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      flexWrap: "wrap",
-                      gap: 6,
-                    }}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                      <StatusBadge
-                        label={grp().kind}
-                        tone={grp().kind === "selector" ? "accent" : "ok"}
-                      />
-                      <Text class="text-foreground font-semibold">
-                        {grp().tag || "(untagged)"}
-                      </Text>
-                    </View>
-                    <ActionButton
-                      label="Remove Group"
-                      variant="danger"
-                      onPress={() =>
-                        draftGroups.set(draftGroups().filter((_, i) => i !== gIdx()))
-                      }
-                    />
-                  </View>
-
-                  <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                    <View style={{ flex: 1 }}>
-                      <FieldInput
-                        label="Group Tag"
-                        value={grp().tag}
-                        onChange={(v) => updateGroup((p) => ({ ...p, tag: v }))}
-                      />
-                    </View>
-                    <View style={{ gap: 4 }}>
-                      <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
-                        Kind
-                      </Text>
-                      <View style={{ flexDirection: "row", gap: 6 }}>
-                        <ChipButton
-                          label="selector"
-                          active={grp().kind === "selector"}
-                          onPress={() => updateGroup((p) => ({ ...p, kind: "selector" }))}
-                        />
-                        <ChipButton
-                          label="url_test"
-                          active={grp().kind === "url_test"}
-                          onPress={() => updateGroup((p) => ({ ...p, kind: "url_test" }))}
+                    <View style={{ gap: 6 }}>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                        }}
+                      >
+                        <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
+                          {`NodeFilters (${grp().filters.length})`}
+                        </Text>
+                        <ActionButton
+                          label="+ Add Filter"
+                          variant="ghost"
+                          onPress={() =>
+                            updateGroup((p) => ({
+                              ...p,
+                              filters: [
+                                ...p.filters,
+                                {
+                                  sources: [],
+                                  outboundTypesText: "",
+                                  includeRegex: "",
+                                  excludeRegex: "",
+                                  includeEndpoints: false,
+                                },
+                              ],
+                            }))
+                          }
                         />
                       </View>
-                    </View>
-                  </View>
 
-                  <FieldInput
-                    label="Explicit Members (comma-separated tags)"
-                    value={grp().explicitMembersText}
-                    placeholder="e.g. auto, direct"
-                    onChange={(v) => updateGroup((p) => ({ ...p, explicitMembersText: v }))}
-                  />
-
-                  <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                    <View style={{ flex: 1 }}>
-                      <FieldInput
-                        label="Default Member"
-                        value={grp().defaultTag}
-                        placeholder="Optional default tag"
-                        onChange={(v) => updateGroup((p) => ({ ...p, defaultTag: v }))}
-                      />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <FieldInput
-                        label="Empty Fallback"
-                        value={grp().emptyFallback}
-                        placeholder="e.g. direct"
-                        onChange={(v) => updateGroup((p) => ({ ...p, emptyFallback: v }))}
-                      />
-                    </View>
-                  </View>
-
-                  <If when={grp().kind === "url_test"}>
-                    <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                      <View style={{ flex: 2 }}>
-                        <FieldInput
-                          label="Probe URL"
-                          value={grp().url}
-                          placeholder="https://www.gstatic.com/generate_204"
-                          onChange={(v) => updateGroup((p) => ({ ...p, url: v }))}
-                        />
-                      </View>
-                      <View style={{ flex: 1 }}>
-                        <FieldInput
-                          label="Interval"
-                          value={grp().interval}
-                          placeholder="3m"
-                          onChange={(v) => updateGroup((p) => ({ ...p, interval: v }))}
-                        />
-                      </View>
-                      <View style={{ flex: 1 }}>
-                        <FieldInput
-                          label="Tolerance (ms)"
-                          value={grp().toleranceText}
-                          placeholder="50"
-                          onChange={(v) => updateGroup((p) => ({ ...p, toleranceText: v }))}
-                        />
-                      </View>
-                    </View>
-                  </If>
-
-                  <View style={{ gap: 6 }}>
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                      }}
-                    >
-                      <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
-                        {`NodeFilters (${grp().filters.length})`}
-                      </Text>
-                      <ActionButton
-                        label="+ Add Filter"
-                        variant="ghost"
-                        onPress={() =>
-                          updateGroup((p) => ({
-                            ...p,
-                            filters: [
-                              ...p.filters,
-                              {
-                                sources: [],
-                                outboundTypesText: "",
-                                includeRegex: "",
-                                excludeRegex: "",
-                                includeEndpoints: false,
-                              },
-                            ],
-                          }))
-                        }
-                      />
-                    </View>
-
-                    <Each of={grp().filters} key="index">
-                      {(flt, fIdx) => {
-                        const updateFilter = (
-                          updater: (prev: NodeFilterDraft) => NodeFilterDraft,
-                        ) => {
-                          updateGroup((p) => ({
-                            ...p,
-                            filters: p.filters.map((item, j) =>
-                              j === fIdx() ? updater(item) : item,
-                            ),
-                          }));
-                        };
-                        return (
-                          <View
-                            class="bg-muted/20 border border-border rounded"
-                            style={{ padding: 8, gap: 6 }}
-                          >
+                      <Each of={grp().filters} key="index">
+                        {(flt, fIdx) => {
+                          const updateFilter = (
+                            updater: (prev: NodeFilterDraft) => NodeFilterDraft,
+                          ) => {
+                            updateGroup((p) => ({
+                              ...p,
+                              filters: p.filters.map((item, j) =>
+                                j === fIdx() ? updater(item) : item,
+                              ),
+                            }));
+                          };
+                          return (
                             <View
-                              style={{
-                                flexDirection: "row",
-                                justifyContent: "space-between",
-                                alignItems: "center",
-                              }}
+                              class="bg-muted/20 border border-border rounded"
+                              style={{ padding: 8, gap: 6 }}
                             >
-                              <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
-                                {`Filter #${fIdx() + 1} (empty Sources = match all attached)`}
-                              </Text>
-                              <ActionButton
-                                label="Remove"
-                                variant="ghost"
-                                onPress={() =>
-                                  updateGroup((p) => ({
-                                    ...p,
-                                    filters: p.filters.filter((_, j) => j !== fIdx()),
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                }}
+                              >
+                                <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                                  {`Filter #${fIdx() + 1} (empty Sources = match all attached)`}
+                                </Text>
+                                <ActionButton
+                                  label="Remove"
+                                  variant="ghost"
+                                  onPress={() =>
+                                    updateGroup((p) => ({
+                                      ...p,
+                                      filters: p.filters.filter((_, j) => j !== fIdx()),
+                                    }))
+                                  }
+                                />
+                              </View>
+
+                              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                                <Each of={store.sources()} key={(s) => s.source.id}>
+                                  {(srcEntry) => (
+                                    <ChipButton
+                                      label={srcEntry().source.id}
+                                      active={flt().sources.includes(srcEntry().source.id)}
+                                      onPress={() =>
+                                        updateFilter((prev) => ({
+                                          ...prev,
+                                          sources: toggleInList(
+                                            prev.sources,
+                                            srcEntry().source.id,
+                                          ),
+                                        }))
+                                      }
+                                    />
+                                  )}
+                                </Each>
+                              </View>
+
+                              <FieldInput
+                                label="Outbound Types (CSV, empty = all)"
+                                value={flt().outboundTypesText}
+                                placeholder="e.g. vless, trojan, shadowsocks"
+                                onChange={(v) =>
+                                  updateFilter((prev) => ({ ...prev, outboundTypesText: v }))
+                                }
+                              />
+
+                              <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
+                                <View style={{ flex: 1 }}>
+                                  <FieldInput
+                                    label="Include Regex"
+                                    value={flt().includeRegex}
+                                    placeholder="e.g. (?i)(JP|SG)"
+                                    onChange={(v) =>
+                                      updateFilter((prev) => ({ ...prev, includeRegex: v }))
+                                    }
+                                  />
+                                </View>
+                                <View style={{ flex: 1 }}>
+                                  <FieldInput
+                                    label="Exclude Regex"
+                                    value={flt().excludeRegex}
+                                    placeholder="e.g. (?i)expired"
+                                    onChange={(v) =>
+                                      updateFilter((prev) => ({ ...prev, excludeRegex: v }))
+                                    }
+                                  />
+                                </View>
+                              </View>
+
+                              <FieldSwitch
+                                label="Include Endpoints (WireGuard / Tailscale)"
+                                checked={flt().includeEndpoints}
+                                onChange={(checked) =>
+                                  updateFilter((prev) => ({
+                                    ...prev,
+                                    includeEndpoints: checked,
                                   }))
                                 }
                               />
                             </View>
-
-                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-                              <Each of={store.sources()} key={(s) => s.source.id}>
-                                {(srcEntry) => (
-                                  <ChipButton
-                                    label={srcEntry().source.id}
-                                    active={flt().sources.includes(srcEntry().source.id)}
-                                    onPress={() =>
-                                      updateFilter((prev) => ({
-                                        ...prev,
-                                        sources: toggleInList(
-                                          prev.sources,
-                                          srcEntry().source.id,
-                                        ),
-                                      }))
-                                    }
-                                  />
-                                )}
-                              </Each>
-                            </View>
-
-                            <FieldInput
-                              label="Outbound Types (CSV, empty = all)"
-                              value={flt().outboundTypesText}
-                              placeholder="e.g. vless, trojan, shadowsocks"
-                              onChange={(v) =>
-                                updateFilter((prev) => ({ ...prev, outboundTypesText: v }))
-                              }
-                            />
-
-                            <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                              <View style={{ flex: 1 }}>
-                                <FieldInput
-                                  label="Include Regex"
-                                  value={flt().includeRegex}
-                                  placeholder="e.g. (?i)(JP|SG)"
-                                  onChange={(v) =>
-                                    updateFilter((prev) => ({ ...prev, includeRegex: v }))
-                                  }
-                                />
-                              </View>
-                              <View style={{ flex: 1 }}>
-                                <FieldInput
-                                  label="Exclude Regex"
-                                  value={flt().excludeRegex}
-                                  placeholder="e.g. (?i)expired"
-                                  onChange={(v) =>
-                                    updateFilter((prev) => ({ ...prev, excludeRegex: v }))
-                                  }
-                                />
-                              </View>
-                            </View>
-
-                            <FieldSwitch
-                              label="Include Endpoints (WireGuard / Tailscale)"
-                              checked={flt().includeEndpoints}
-                              onChange={(checked) =>
-                                updateFilter((prev) => ({
-                                  ...prev,
-                                  includeEndpoints: checked,
-                                }))
-                              }
-                            />
-                          </View>
-                        );
-                      }}
-                    </Each>
-                  </View>
-                </View>
-              );
-            }}
-          </Each>
-
-          {/* Detour Bindings */}
-          <View
-            style={{
-              flexDirection: "row",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 6,
-            }}
-          >
-            <Text class="text-foreground font-semibold">
-              {`Detour Bindings (${draftDetours().length})`}
-            </Text>
-            <ActionButton
-              label="+ Add Detour Binding"
-              variant="secondary"
-              onPress={() =>
-                draftDetours.set([
-                  ...draftDetours(),
-                  {
-                    id: `binding-${draftDetours().length + 1}`,
-                    targetSources: [],
-                    targetTagsText: "",
-                    includeRegex: "",
-                    detour: "proxy",
-                  },
-                ])
-              }
-              testId="btn-add-detour-binding"
-            />
-          </View>
-
-          <Each of={draftDetours()} key="index">
-            {(binding, bIdx) => {
-              const updateBinding = (
-                updater: (prev: DetourBindingDraft) => DetourBindingDraft,
-              ) => {
-                draftDetours.set(
-                  draftDetours().map((item, i) => (i === bIdx() ? updater(item) : item)),
-                );
-              };
-              return (
-                <View
-                  class="border border-border rounded bg-card"
-                  style={{ padding: terminal ? 6 : 10, gap: 8 }}
-                >
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                    }}
-                  >
-                    <Text class="text-foreground font-semibold">
-                      {`Detour Binding: ${binding().id || `#${bIdx() + 1}`}`}
-                    </Text>
-                    <ActionButton
-                      label="Remove"
-                      variant="danger"
-                      onPress={() =>
-                        draftDetours.set(draftDetours().filter((_, i) => i !== bIdx()))
-                      }
-                    />
-                  </View>
-
-                  <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                    <View style={{ flex: 1 }}>
-                      <FieldInput
-                        label="Binding ID"
-                        value={binding().id}
-                        onChange={(v) => updateBinding((p) => ({ ...p, id: v }))}
-                      />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <FieldInput
-                        label="Upstream Detour Tag"
-                        value={binding().detour}
-                        placeholder="e.g. landing-group"
-                        onChange={(v) => updateBinding((p) => ({ ...p, detour: v }))}
-                      />
-                    </View>
-                  </View>
-
-                  <View style={{ gap: 4 }}>
-                    <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
-                      Target Sources
-                    </Text>
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-                      <Each of={store.sources()} key={(s) => s.source.id}>
-                        {(srcEntry) => (
-                          <ChipButton
-                            label={srcEntry().source.id}
-                            active={binding().targetSources.includes(srcEntry().source.id)}
-                            onPress={() =>
-                              updateBinding((p) => ({
-                                ...p,
-                                targetSources: toggleInList(
-                                  p.targetSources,
-                                  srcEntry().source.id,
-                                ),
-                              }))
-                            }
-                          />
-                        )}
+                          );
+                        }}
                       </Each>
                     </View>
                   </View>
+                );
+              }}
+            </Each>
 
-                  <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                    <View style={{ flex: 1 }}>
-                      <FieldInput
-                        label="Target Tags (CSV)"
-                        value={binding().targetTagsText}
-                        placeholder="e.g. src/us-1, custom-node"
-                        onChange={(v) => updateBinding((p) => ({ ...p, targetTagsText: v }))}
-                      />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <FieldInput
-                        label="Include Regex"
-                        value={binding().includeRegex}
-                        placeholder="Optional tag regex"
-                        onChange={(v) => updateBinding((p) => ({ ...p, includeRegex: v }))}
-                      />
-                    </View>
-                  </View>
-                </View>
-              );
-            }}
-          </Each>
-
-          {/* Extra outbounds / endpoints summary */}
-          <View class="border border-border rounded" style={{ padding: 10, gap: 6 }}>
+            {/* Detour Bindings */}
             <View
               style={{
                 flexDirection: "row",
@@ -2291,494 +2490,40 @@ export function ModulesScreen(props: { store: AppStore }) {
               }}
             >
               <Text class="text-foreground font-semibold">
-                Extra Outbounds & Endpoints
-              </Text>
-              <View style={{ flexDirection: "row", gap: 6 }}>
-                <If
-                  when={!draftExtraOutbounds().some((o) => String(o.tag ?? "") === "direct")}
-                >
-                  <ActionButton
-                    label="+ Add direct"
-                    variant="secondary"
-                    onPress={() =>
-                      draftExtraOutbounds.set([
-                        ...draftExtraOutbounds(),
-                        { type: "direct", tag: "direct" },
-                      ])
-                    }
-                  />
-                </If>
-                <ActionButton
-                  label="Edit in Raw JSONC"
-                  variant="ghost"
-                  onPress={() => switchEditorMode("raw")}
-                />
-              </View>
-            </View>
-            <KeyValueRow
-              label="extra_outbounds"
-              value={
-                draftExtraOutbounds().length > 0
-                  ? draftExtraOutbounds()
-                      .map((o) => `${String(o.tag ?? "?")} (${String(o.type ?? "?")})`)
-                      .join(", ")
-                  : "0"
-              }
-              mono
-            />
-            <KeyValueRow
-              label="extra_endpoints"
-              value={
-                draftExtraEndpoints().length > 0
-                  ? draftExtraEndpoints()
-                      .map((e) => `${String(e.tag ?? "?")} (${String(e.type ?? "?")})`)
-                      .join(", ")
-                  : "0"
-              }
-              mono
-            />
-          </View>
-        </View>
-      </If>
-
-      {/* ==================== ROUTING ==================== */}
-      <If when={activeKind() === "routing"}>
-        <View style={{ gap: 12 }}>
-          <FieldInput
-            label="Final Outbound"
-            value={draftFinalOutbound()}
-            placeholder="e.g. proxy or direct"
-            onChange={(v) => draftFinalOutbound.set(v)}
-            testId="input-routing-final"
-          />
-
-          {renderPipelineRulesEditor(draftRouteRules, false)}
-
-          <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
-            <Text class="text-foreground font-semibold">
-              {`Rule Sets (${draftRuleSets().length})`}
-            </Text>
-
-            <Each of={draftRuleSets()} key="index">
-              {(rs, idx) => (
-                <View
-                  class="bg-card border border-border rounded"
-                  style={{
-                    padding: 8,
-                    flexDirection: "row",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: 6,
-                  }}
-                >
-                  <View style={{ gap: 2 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                      <StatusBadge label={String(rs().type ?? "remote")} tone="accent" />
-                      <StatusBadge label={String(rs().format ?? "binary")} tone="muted" />
-                      <Text class="text-foreground font-semibold">
-                        {String(rs().tag ?? "(untagged)")}
-                      </Text>
-                    </View>
-                    <Text
-                      class="text-muted-foreground"
-                      style={{ fontFamily: "monospace", fontSize: 12 }}
-                    >
-                      {String(rs().url ?? rs().path ?? "")}
-                      {rs().http_client ? ` [http_client=${String(rs().http_client)}]` : ""}
-                    </Text>
-                  </View>
-                  <ActionButton
-                    label="Remove"
-                    variant="danger"
-                    onPress={() =>
-                      draftRuleSets.set(draftRuleSets().filter((_, i) => i !== idx()))
-                    }
-                  />
-                </View>
-              )}
-            </Each>
-
-            <View class="bg-muted/20 border border-border rounded" style={{ padding: 8, gap: 8 }}>
-              <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
-                Add Rule Set
-              </Text>
-              <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                <View style={{ flex: 1 }}>
-                  <FieldInput
-                    label="Tag"
-                    value={newRsTag()}
-                    placeholder="e.g. geosite-cn"
-                    onChange={(v) => newRsTag.set(v)}
-                  />
-                </View>
-                <View style={{ gap: 4 }}>
-                  <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
-                    Type & Format
-                  </Text>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-                    <ChipButton
-                      label="remote"
-                      active={newRsType() === "remote"}
-                      onPress={() => newRsType.set("remote")}
-                    />
-                    <ChipButton
-                      label="local"
-                      active={newRsType() === "local"}
-                      onPress={() => newRsType.set("local")}
-                    />
-                    <ChipButton
-                      label="binary"
-                      active={newRsFormat() === "binary"}
-                      onPress={() => newRsFormat.set("binary")}
-                    />
-                    <ChipButton
-                      label="source"
-                      active={newRsFormat() === "source"}
-                      onPress={() => newRsFormat.set("source")}
-                    />
-                  </View>
-                </View>
-              </View>
-              <FieldInput
-                label={newRsType() === "remote" ? "URL" : "Local Path"}
-                value={newRsLocation()}
-                placeholder={
-                  newRsType() === "remote"
-                    ? "https://raw.githubusercontent.com/.../rule-set.srs"
-                    : "/path/to/rule-set.srs"
-                }
-                onChange={(v) => newRsLocation.set(v)}
-              />
-              <If when={newRsType() === "remote"}>
-                <FieldInput
-                  label="HTTP Client Tag (optional, sing-box >= 1.14)"
-                  value={newRsHttpClient()}
-                  placeholder="Optional http_client tag"
-                  onChange={(v) => newRsHttpClient.set(v)}
-                />
-              </If>
-              <ActionButton
-                label="+ Add Rule Set"
-                variant="secondary"
-                onPress={() => {
-                  const tag = newRsTag().trim();
-                  const loc = newRsLocation().trim();
-                  if (!tag || !loc) return;
-                  const entry: Record<string, unknown> = {
-                    tag,
-                    type: newRsType(),
-                    format: newRsFormat(),
-                  };
-                  if (newRsType() === "remote") {
-                    entry.url = loc;
-                    if (newRsHttpClient().trim()) {
-                      entry.http_client = newRsHttpClient().trim();
-                    }
-                  } else {
-                    entry.path = loc;
-                  }
-                  draftRuleSets.set([...draftRuleSets(), entry]);
-                  newRsTag.set("");
-                  newRsLocation.set("");
-                  newRsHttpClient.set("");
-                }}
-              />
-            </View>
-          </View>
-        </View>
-      </If>
-
-      {/* ==================== DNS ==================== */}
-      <If when={activeKind() === "dns"}>
-        <View style={{ gap: 12 }}>
-          <FieldInput
-            label="Final DNS Server"
-            value={draftFinalServer()}
-            placeholder="e.g. remote"
-            onChange={(v) => draftFinalServer.set(v)}
-            testId="input-dns-final"
-          />
-
-          <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
-            <Text class="text-foreground font-semibold">
-              {`Typed DNS Servers (${draftDnsServers().length})`}
-            </Text>
-
-            <Each of={draftDnsServers()} key="index">
-              {(srv, idx) => (
-                <View
-                  class="bg-card border border-border rounded"
-                  style={{
-                    padding: 8,
-                    flexDirection: "row",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: 6,
-                  }}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                    <StatusBadge label={String(srv().type ?? "unknown")} tone="accent" />
-                    <Text class="text-foreground font-semibold">
-                      {String(srv().tag ?? "(untagged)")}
-                    </Text>
-                    <If when={Boolean(srv().server)}>
-                      <Text
-                        class="text-muted-foreground"
-                        style={{ fontFamily: "monospace", fontSize: 12 }}
-                      >
-                        {String(srv().server)}
-                      </Text>
-                    </If>
-                    <If when={Boolean(srv().detour)}>
-                      <StatusBadge label={`detour:${String(srv().detour)}`} tone="muted" />
-                    </If>
-                  </View>
-                  <ActionButton
-                    label="Remove"
-                    variant="danger"
-                    onPress={() =>
-                      draftDnsServers.set(draftDnsServers().filter((_, i) => i !== idx()))
-                    }
-                  />
-                </View>
-              )}
-            </Each>
-
-            <View class="bg-muted/20 border border-border rounded" style={{ padding: 8, gap: 8 }}>
-              <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
-                Add Typed DNS Server (sing-box &gt;= 1.14)
-              </Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-                <Each of={DNS_SERVER_TYPES} key={(t) => t}>
-                  {(t) => (
-                    <ChipButton
-                      label={t()}
-                      active={newDnsType() === t()}
-                      onPress={() => newDnsType.set(t())}
-                    />
-                  )}
-                </Each>
-              </View>
-              <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                <View style={{ flex: 1 }}>
-                  <FieldInput
-                    label="Tag"
-                    value={newDnsTag()}
-                    placeholder="e.g. cloudflare"
-                    onChange={(v) => newDnsTag.set(v)}
-                  />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <FieldInput
-                    label="Server (optional for local/dhcp/fakeip)"
-                    value={newDnsServer()}
-                    placeholder="1.1.1.1"
-                    onChange={(v) => newDnsServer.set(v)}
-                  />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <FieldInput
-                    label="Detour (optional)"
-                    value={newDnsDetour()}
-                    placeholder="e.g. proxy"
-                    onChange={(v) => newDnsDetour.set(v)}
-                  />
-                </View>
-              </View>
-              <ActionButton
-                label="+ Add DNS Server"
-                variant="secondary"
-                onPress={() => {
-                  const tag = newDnsTag().trim();
-                  if (!tag) return;
-                  const entry: Record<string, unknown> = {
-                    tag,
-                    type: newDnsType(),
-                  };
-                  if (newDnsServer().trim()) entry.server = newDnsServer().trim();
-                  if (newDnsDetour().trim()) entry.detour = newDnsDetour().trim();
-                  draftDnsServers.set([...draftDnsServers(), entry]);
-                  newDnsTag.set("");
-                  newDnsDetour.set("");
-                }}
-              />
-            </View>
-          </View>
-
-          {renderPipelineRulesEditor(draftDnsRules, true)}
-        </View>
-      </If>
-
-      {/* ==================== INFRA ==================== */}
-      <If when={activeKind() === "infra"}>
-        <View style={{ gap: 12 }}>
-          <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
-            <Text class="text-foreground font-semibold">Logging</Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-              <Each of={LOG_LEVELS} key={(lvl) => lvl}>
-                {(lvl) => (
-                  <ChipButton
-                    label={lvl()}
-                    active={draftLogLevel() === lvl()}
-                    onPress={() => draftLogLevel.set(lvl())}
-                  />
-                )}
-              </Each>
-            </View>
-            <FieldSwitch
-              label="Include Timestamp"
-              checked={draftLogTimestamp()}
-              onChange={(checked) => draftLogTimestamp.set(checked)}
-            />
-          </View>
-
-          <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
-            <Text class="text-foreground font-semibold">NTP Time Sync</Text>
-            <FieldSwitch
-              label="Enable NTP"
-              checked={draftNtpEnabled()}
-              onChange={(checked) => draftNtpEnabled.set(checked)}
-            />
-            <If when={draftNtpEnabled()}>
-              <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
-                <View style={{ flex: 2 }}>
-                  <FieldInput
-                    label="NTP Server"
-                    value={draftNtpServer()}
-                    onChange={(v) => draftNtpServer.set(v)}
-                  />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <FieldInput
-                    label="Port"
-                    value={draftNtpPort()}
-                    onChange={(v) => draftNtpPort.set(v)}
-                  />
-                </View>
-              </View>
-            </If>
-          </View>
-
-          <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
-            <Text class="text-foreground font-semibold">Certificate Store</Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-              <Each of={CERT_STORES} key={(st) => st}>
-                {(st) => (
-                  <ChipButton
-                    label={st()}
-                    active={draftCertStore() === st()}
-                    onPress={() => draftCertStore.set(st())}
-                  />
-                )}
-              </Each>
-            </View>
-          </View>
-
-          <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
-            <Text class="text-foreground font-semibold">Cache File</Text>
-            <FieldSwitch
-              label="Enable experimental.cache_file"
-              checked={draftCacheEnabled()}
-              onChange={(checked) => draftCacheEnabled.set(checked)}
-            />
-            <If when={draftCacheEnabled()}>
-              <FieldInput
-                label="Cache File Path (optional)"
-                value={draftCachePath()}
-                placeholder="Default state directory"
-                onChange={(v) => draftCachePath.set(v)}
-              />
-            </If>
-          </View>
-
-          <View class="border border-border rounded" style={{ padding: 10, gap: 6 }}>
-            <View
-              style={{
-                flexDirection: "row",
-                justifyContent: "space-between",
-                alignItems: "center",
-              }}
-            >
-              <Text class="text-foreground font-semibold">Advanced Infra Sections</Text>
-              <ActionButton
-                label="Edit Full JSONC"
-                variant="ghost"
-                onPress={() => switchEditorMode("raw")}
-              />
-            </View>
-            <KeyValueRow
-              label="http_clients"
-              value={String(draftInfraCounts().httpClients.length)}
-              mono
-            />
-            <KeyValueRow
-              label="certificate_providers"
-              value={String(draftInfraCounts().certProviders.length)}
-              mono
-            />
-            <KeyValueRow
-              label="network_namespaces"
-              value={String(draftInfraCounts().netNamespaces.length)}
-              mono
-            />
-            <KeyValueRow
-              label="services"
-              value={String(draftInfraCounts().services.length)}
-              mono
-            />
-          </View>
-        </View>
-      </If>
-
-      {/* ==================== PATCH ==================== */}
-      <If when={activeKind() === "patch"}>
-        <View style={{ gap: 12 }}>
-          <FieldInput
-            label="RFC 7396 Merge Patch (JSON Object)"
-            value={draftPatchMergeText()}
-            placeholder='{"log": {"level": "debug"}}'
-            onChange={(v) => draftPatchMergeText.set(v)}
-            multiline
-            testId="input-patch-merge"
-          />
-
-          <View style={{ gap: 8 }}>
-            <View
-              style={{
-                flexDirection: "row",
-                justifyContent: "space-between",
-                alignItems: "center",
-              }}
-            >
-              <Text class="text-foreground font-semibold">
-                {`Array Patch Operations (${draftPatchOps().length})`}
+                {`Detour Bindings (${draftDetours().length})`}
               </Text>
               <ActionButton
-                label="+ Add Array Op"
+                label="+ Add Detour Binding"
                 variant="secondary"
                 onPress={() =>
-                  draftPatchOps.set([
-                    ...draftPatchOps(),
-                    { pointer: "/route/rules", mode: "append", itemsText: "[]" },
+                  draftDetours.set([
+                    ...draftDetours(),
+                    {
+                      id: `binding-${draftDetours().length + 1}`,
+                      targetSources: [],
+                      targetTagsText: "",
+                      includeRegex: "",
+                      detour: "proxy",
+                    },
                   ])
                 }
-                testId="btn-add-array-patch-op"
+                testId="btn-add-detour-binding"
               />
             </View>
 
-            <Each of={draftPatchOps()} key="index">
-              {(op, idx) => {
-                const updateOp = (updater: (prev: ArrayPatchOpDraft) => ArrayPatchOpDraft) => {
-                  draftPatchOps.set(
-                    draftPatchOps().map((item, i) => (i === idx() ? updater(item) : item)),
+            <Each of={draftDetours()} key="index">
+              {(binding, bIdx) => {
+                const updateBinding = (
+                  updater: (prev: DetourBindingDraft) => DetourBindingDraft,
+                ) => {
+                  draftDetours.set(
+                    draftDetours().map((item, i) => (i === bIdx() ? updater(item) : item)),
                   );
                 };
                 return (
                   <View
                     class="border border-border rounded bg-card"
-                    style={{ padding: 10, gap: 8 }}
+                    style={{ padding: terminal ? 6 : 10, gap: 8 }}
                   >
                     <View
                       style={{
@@ -2787,52 +2532,687 @@ export function ModulesScreen(props: { store: AppStore }) {
                         alignItems: "center",
                       }}
                     >
-                      <Text class="text-foreground font-semibold">{`Op #${idx() + 1}`}</Text>
+                      <Text class="text-foreground font-semibold">
+                        {`Detour Binding: ${binding().id || `#${bIdx() + 1}`}`}
+                      </Text>
                       <ActionButton
                         label="Remove"
                         variant="danger"
                         onPress={() =>
-                          draftPatchOps.set(draftPatchOps().filter((_, i) => i !== idx()))
+                          draftDetours.set(draftDetours().filter((_, i) => i !== bIdx()))
                         }
                       />
                     </View>
-                    <FieldInput
-                      label="RFC 6901 JSON Pointer"
-                      value={op().pointer}
-                      placeholder="/route/rules"
-                      onChange={(v) => updateOp((p) => ({ ...p, pointer: v }))}
-                    />
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-                      <Each of={ARRAY_PATCH_MODES} key={(m) => m}>
-                        {(m) => (
-                          <ChipButton
-                            label={m()}
-                            active={op().mode === m()}
-                            onPress={() => updateOp((p) => ({ ...p, mode: m() }))}
-                          />
-                        )}
-                      </Each>
+
+                    <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
+                      <View style={{ flex: 1 }}>
+                        <FieldInput
+                          label="Binding ID"
+                          value={binding().id}
+                          onChange={(v) => updateBinding((p) => ({ ...p, id: v }))}
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <FieldInput
+                          label="Upstream Detour Tag"
+                          value={binding().detour}
+                          placeholder="e.g. landing-group"
+                          onChange={(v) => updateBinding((p) => ({ ...p, detour: v }))}
+                        />
+                      </View>
                     </View>
-                    <FieldInput
-                      label="Items (JSON Array)"
-                      value={op().itemsText}
-                      placeholder='[{"domain": ["example.com"], "action": "reject"}]'
-                      onChange={(v) => updateOp((p) => ({ ...p, itemsText: v }))}
-                      multiline
-                    />
+
+                    <View style={{ gap: 4 }}>
+                      <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                        Target Sources
+                      </Text>
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                        <Each of={store.sources()} key={(s) => s.source.id}>
+                          {(srcEntry) => (
+                            <ChipButton
+                              label={srcEntry().source.id}
+                              active={binding().targetSources.includes(srcEntry().source.id)}
+                              onPress={() =>
+                                updateBinding((p) => ({
+                                  ...p,
+                                  targetSources: toggleInList(
+                                    p.targetSources,
+                                    srcEntry().source.id,
+                                  ),
+                                }))
+                              }
+                            />
+                          )}
+                        </Each>
+                      </View>
+                    </View>
+
+                    <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
+                      <View style={{ flex: 1 }}>
+                        <FieldInput
+                          label="Target Tags (CSV)"
+                          value={binding().targetTagsText}
+                          placeholder="e.g. src/us-1, custom-node"
+                          onChange={(v) => updateBinding((p) => ({ ...p, targetTagsText: v }))}
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <FieldInput
+                          label="Include Regex"
+                          value={binding().includeRegex}
+                          placeholder="Optional tag regex"
+                          onChange={(v) => updateBinding((p) => ({ ...p, includeRegex: v }))}
+                        />
+                      </View>
+                    </View>
                   </View>
                 );
               }}
             </Each>
+
+            {/* Extra outbounds / endpoints summary */}
+            <View class="border border-border rounded" style={{ padding: 10, gap: 6 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 6,
+                }}
+              >
+                <Text class="text-foreground font-semibold">
+                  Extra Outbounds & Endpoints
+                </Text>
+                <View style={{ flexDirection: "row", gap: 6 }}>
+                  <If
+                    when={!draftExtraOutbounds().some((o) => String(o.tag ?? "") === "direct")}
+                  >
+                    <ActionButton
+                      label="+ Add direct"
+                      variant="secondary"
+                      onPress={() =>
+                        draftExtraOutbounds.set([
+                          ...draftExtraOutbounds(),
+                          { type: "direct", tag: "direct" },
+                        ])
+                      }
+                    />
+                  </If>
+                  <ActionButton
+                    label="Edit in Raw JSONC"
+                    variant="ghost"
+                    onPress={() => switchEditorMode("raw")}
+                  />
+                </View>
+              </View>
+              <KeyValueRow
+                label="extra_outbounds"
+                value={
+                  draftExtraOutbounds().length > 0
+                    ? draftExtraOutbounds()
+                        .map((o) => `${String(o.tag ?? "?")} (${String(o.type ?? "?")})`)
+                        .join(", ")
+                    : "0"
+                }
+                mono
+              />
+              <KeyValueRow
+                label="extra_endpoints"
+                value={
+                  draftExtraEndpoints().length > 0
+                    ? draftExtraEndpoints()
+                        .map((e) => `${String(e.tag ?? "?")} (${String(e.type ?? "?")})`)
+                        .join(", ")
+                    : "0"
+                }
+                mono
+              />
+            </View>
           </View>
-        </View>
-      </If>
-    </View>
+        </If>
+
+        {/* ==================== ROUTING ==================== */}
+        <If when={activeKind() === "routing"}>
+          <View style={{ gap: 12 }}>
+            <FieldInput
+              label="Final Outbound"
+              value={draftFinalOutbound()}
+              placeholder="e.g. proxy or direct"
+              onChange={(v) => draftFinalOutbound.set(v)}
+              testId="input-routing-final"
+            />
+
+            {renderPipelineRulesEditor(draftRouteRules, false)}
+
+            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+              <Text class="text-foreground font-semibold">
+                {`Rule Sets (${draftRuleSets().length})`}
+              </Text>
+
+              <Each of={draftRuleSets()} key="index">
+                {(rs, idx) => (
+                  <View
+                    class="bg-card border border-border rounded"
+                    style={{
+                      padding: 8,
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 6,
+                    }}
+                  >
+                    <View style={{ gap: 2 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <StatusBadge label={String(rs().type ?? "remote")} tone="accent" />
+                        <StatusBadge label={String(rs().format ?? "binary")} tone="muted" />
+                        <Text class="text-foreground font-semibold">
+                          {String(rs().tag ?? "(untagged)")}
+                        </Text>
+                      </View>
+                      <Text
+                        class="text-muted-foreground"
+                        style={{ fontFamily: "monospace", fontSize: 12 }}
+                      >
+                        {String(rs().url ?? rs().path ?? "")}
+                        {rs().http_client ? ` [http_client=${String(rs().http_client)}]` : ""}
+                      </Text>
+                    </View>
+                    <ActionButton
+                      label="Remove"
+                      variant="danger"
+                      onPress={() =>
+                        draftRuleSets.set(draftRuleSets().filter((_, i) => i !== idx()))
+                      }
+                    />
+                  </View>
+                )}
+              </Each>
+
+              <View class="bg-muted/20 border border-border rounded" style={{ padding: 8, gap: 8 }}>
+                <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
+                  Add Rule Set
+                </Text>
+                <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
+                  <View style={{ flex: 1 }}>
+                    <FieldInput
+                      label="Tag"
+                      value={newRsTag()}
+                      placeholder="e.g. geosite-cn"
+                      onChange={(v) => newRsTag.set(v)}
+                    />
+                  </View>
+                  <View style={{ gap: 4 }}>
+                    <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                      Type & Format
+                    </Text>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                      <ChipButton
+                        label="remote"
+                        active={newRsType() === "remote"}
+                        onPress={() => newRsType.set("remote")}
+                      />
+                      <ChipButton
+                        label="local"
+                        active={newRsType() === "local"}
+                        onPress={() => newRsType.set("local")}
+                      />
+                      <ChipButton
+                        label="binary"
+                        active={newRsFormat() === "binary"}
+                        onPress={() => newRsFormat.set("binary")}
+                      />
+                      <ChipButton
+                        label="source"
+                        active={newRsFormat() === "source"}
+                        onPress={() => newRsFormat.set("source")}
+                      />
+                    </View>
+                  </View>
+                </View>
+                <FieldInput
+                  label={newRsType() === "remote" ? "URL" : "Local Path"}
+                  value={newRsLocation()}
+                  placeholder={
+                    newRsType() === "remote"
+                      ? "https://raw.githubusercontent.com/.../rule-set.srs"
+                      : "/path/to/rule-set.srs"
+                  }
+                  onChange={(v) => newRsLocation.set(v)}
+                />
+                <If when={newRsType() === "remote"}>
+                  <FieldInput
+                    label="HTTP Client Tag (optional, sing-box >= 1.14)"
+                    value={newRsHttpClient()}
+                    placeholder="Optional http_client tag"
+                    onChange={(v) => newRsHttpClient.set(v)}
+                  />
+                </If>
+                <ActionButton
+                  label="+ Add Rule Set"
+                  variant="secondary"
+                  onPress={() => {
+                    const tag = newRsTag().trim();
+                    const loc = newRsLocation().trim();
+                    if (!tag || !loc) return;
+                    const entry: Record<string, unknown> = {
+                      tag,
+                      type: newRsType(),
+                      format: newRsFormat(),
+                    };
+                    if (newRsType() === "remote") {
+                      entry.url = loc;
+                      if (newRsHttpClient().trim()) {
+                        entry.http_client = newRsHttpClient().trim();
+                      }
+                    } else {
+                      entry.path = loc;
+                    }
+                    draftRuleSets.set([...draftRuleSets(), entry]);
+                    newRsTag.set("");
+                    newRsLocation.set("");
+                    newRsHttpClient.set("");
+                  }}
+                />
+              </View>
+            </View>
+          </View>
+        </If>
+
+        {/* ==================== DNS ==================== */}
+        <If when={activeKind() === "dns"}>
+          <View style={{ gap: 12 }}>
+            <FieldInput
+              label="Final DNS Server"
+              value={draftFinalServer()}
+              placeholder="e.g. remote"
+              onChange={(v) => draftFinalServer.set(v)}
+              testId="input-dns-final"
+            />
+
+            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+              <Text class="text-foreground font-semibold">
+                {`Typed DNS Servers (${draftDnsServers().length})`}
+              </Text>
+
+              <Each of={draftDnsServers()} key="index">
+                {(srv, idx) => (
+                  <View
+                    class="bg-card border border-border rounded"
+                    style={{
+                      padding: 8,
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 6,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 6,
+                      }}
+                    >
+                      <StatusBadge label={String(srv().type ?? "unknown")} tone="accent" />
+                      <Text class="text-foreground font-semibold">
+                        {String(srv().tag ?? "(untagged)")}
+                      </Text>
+                      <If when={Boolean(srv().server)}>
+                        <Text
+                          class="text-muted-foreground"
+                          style={{ fontFamily: "monospace", fontSize: 12 }}
+                        >
+                          {String(srv().server)}
+                        </Text>
+                      </If>
+                      <If when={Boolean(srv().detour)}>
+                        <StatusBadge label={`detour:${String(srv().detour)}`} tone="muted" />
+                      </If>
+                    </View>
+                    <ActionButton
+                      label="Remove"
+                      variant="danger"
+                      onPress={() =>
+                        draftDnsServers.set(draftDnsServers().filter((_, i) => i !== idx()))
+                      }
+                    />
+                  </View>
+                )}
+              </Each>
+
+              <View class="bg-muted/20 border border-border rounded" style={{ padding: 8, gap: 8 }}>
+                <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
+                  Add Typed DNS Server (sing-box &gt;= 1.14)
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                  <Each of={DNS_SERVER_TYPES} key={(t) => t}>
+                    {(t) => (
+                      <ChipButton
+                        label={t()}
+                        active={newDnsType() === t()}
+                        onPress={() => newDnsType.set(t())}
+                      />
+                    )}
+                  </Each>
+                </View>
+                <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
+                  <View style={{ flex: 1 }}>
+                    <FieldInput
+                      label="Tag"
+                      value={newDnsTag()}
+                      placeholder="e.g. cloudflare"
+                      onChange={(v) => newDnsTag.set(v)}
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <FieldInput
+                      label="Server (optional for local/dhcp/fakeip)"
+                      value={newDnsServer()}
+                      placeholder="1.1.1.1"
+                      onChange={(v) => newDnsServer.set(v)}
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <FieldInput
+                      label="Detour (optional)"
+                      value={newDnsDetour()}
+                      placeholder="e.g. proxy"
+                      onChange={(v) => newDnsDetour.set(v)}
+                    />
+                  </View>
+                </View>
+                <ActionButton
+                  label="+ Add DNS Server"
+                  variant="secondary"
+                  onPress={() => {
+                    const tag = newDnsTag().trim();
+                    if (!tag) return;
+                    const entry: Record<string, unknown> = {
+                      tag,
+                      type: newDnsType(),
+                    };
+                    if (newDnsServer().trim()) entry.server = newDnsServer().trim();
+                    if (newDnsDetour().trim()) entry.detour = newDnsDetour().trim();
+                    draftDnsServers.set([...draftDnsServers(), entry]);
+                    newDnsTag.set("");
+                    newDnsDetour.set("");
+                  }}
+                />
+              </View>
+            </View>
+
+            {renderPipelineRulesEditor(draftDnsRules, true)}
+          </View>
+        </If>
+
+        {/* ==================== INFRA ==================== */}
+        <If when={activeKind() === "infra"}>
+          <View style={{ gap: 12 }}>
+            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+              <Text class="text-foreground font-semibold">Logging</Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                <Each of={LOG_LEVELS} key={(lvl) => lvl}>
+                  {(lvl) => (
+                    <ChipButton
+                      label={lvl()}
+                      active={draftLogLevel() === lvl()}
+                      onPress={() => draftLogLevel.set(lvl())}
+                    />
+                  )}
+                </Each>
+              </View>
+              <FieldSwitch
+                label="Include Timestamp"
+                checked={draftLogTimestamp()}
+                onChange={(checked) => draftLogTimestamp.set(checked)}
+              />
+            </View>
+
+            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+              <Text class="text-foreground font-semibold">NTP Time Sync</Text>
+              <FieldSwitch
+                label="Enable NTP"
+                checked={draftNtpEnabled()}
+                onChange={(checked) => draftNtpEnabled.set(checked)}
+              />
+              <If when={draftNtpEnabled()}>
+                <View style={{ flexDirection: terminal ? "column" : "row", gap: 8 }}>
+                  <View style={{ flex: 2 }}>
+                    <FieldInput
+                      label="NTP Server"
+                      value={draftNtpServer()}
+                      onChange={(v) => draftNtpServer.set(v)}
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <FieldInput
+                      label="Port"
+                      value={draftNtpPort()}
+                      onChange={(v) => draftNtpPort.set(v)}
+                    />
+                  </View>
+                </View>
+              </If>
+            </View>
+
+            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+              <Text class="text-foreground font-semibold">Certificate Store</Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                <Each of={CERT_STORES} key={(st) => st}>
+                  {(st) => (
+                    <ChipButton
+                      label={st()}
+                      active={draftCertStore() === st()}
+                      onPress={() => draftCertStore.set(st())}
+                    />
+                  )}
+                </Each>
+              </View>
+            </View>
+
+            <View class="border border-border rounded" style={{ padding: 10, gap: 8 }}>
+              <Text class="text-foreground font-semibold">Cache File</Text>
+              <FieldSwitch
+                label="Enable experimental.cache_file"
+                checked={draftCacheEnabled()}
+                onChange={(checked) => draftCacheEnabled.set(checked)}
+              />
+              <If when={draftCacheEnabled()}>
+                <FieldInput
+                  label="Cache File Path (optional)"
+                  value={draftCachePath()}
+                  placeholder="Default state directory"
+                  onChange={(v) => draftCachePath.set(v)}
+                />
+              </If>
+            </View>
+
+            <View class="border border-border rounded" style={{ padding: 10, gap: 6 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                }}
+              >
+                <Text class="text-foreground font-semibold">Advanced Infra Sections</Text>
+                <ActionButton
+                  label="Edit Full JSONC"
+                  variant="ghost"
+                  onPress={() => switchEditorMode("raw")}
+                />
+              </View>
+              <KeyValueRow
+                label="http_clients"
+                value={String(draftInfraCounts().httpClients.length)}
+                mono
+              />
+              <KeyValueRow
+                label="certificate_providers"
+                value={String(draftInfraCounts().certProviders.length)}
+                mono
+              />
+              <KeyValueRow
+                label="network_namespaces"
+                value={String(draftInfraCounts().netNamespaces.length)}
+                mono
+              />
+              <KeyValueRow
+                label="services"
+                value={String(draftInfraCounts().services.length)}
+                mono
+              />
+            </View>
+          </View>
+        </If>
+
+        {/* ==================== PATCH ==================== */}
+        <If when={activeKind() === "patch"}>
+          <View style={{ gap: 12 }}>
+            <FieldInput
+              label="RFC 7396 Merge Patch (JSON Object)"
+              value={draftPatchMergeText()}
+              placeholder='{"log": {"level": "debug"}}'
+              onChange={(v) => draftPatchMergeText.set(v)}
+              multiline
+              testId="input-patch-merge"
+            />
+
+            <View style={{ gap: 8 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                }}
+              >
+                <Text class="text-foreground font-semibold">
+                  {`Array Patch Operations (${draftPatchOps().length})`}
+                </Text>
+                <ActionButton
+                  label="+ Add Array Op"
+                  variant="secondary"
+                  onPress={() =>
+                    draftPatchOps.set([
+                      ...draftPatchOps(),
+                      { pointer: "/route/rules", mode: "append", itemsText: "[]" },
+                    ])
+                  }
+                  testId="btn-add-array-patch-op"
+                />
+              </View>
+
+              <Each of={draftPatchOps()} key="index">
+                {(op, idx) => {
+                  const updateOp = (updater: (prev: ArrayPatchOpDraft) => ArrayPatchOpDraft) => {
+                    draftPatchOps.set(
+                      draftPatchOps().map((item, i) => (i === idx() ? updater(item) : item)),
+                    );
+                  };
+                  return (
+                    <View
+                      class="border border-border rounded bg-card"
+                      style={{ padding: 10, gap: 8 }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                        }}
+                      >
+                        <Text class="text-foreground font-semibold">{`Op #${idx() + 1}`}</Text>
+                        <ActionButton
+                          label="Remove"
+                          variant="danger"
+                          onPress={() =>
+                            draftPatchOps.set(draftPatchOps().filter((_, i) => i !== idx()))
+                          }
+                        />
+                      </View>
+                      <FieldInput
+                        label="RFC 6901 JSON Pointer"
+                        value={op().pointer}
+                        placeholder="/route/rules"
+                        onChange={(v) => updateOp((p) => ({ ...p, pointer: v }))}
+                      />
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                        <Each of={ARRAY_PATCH_MODES} key={(m) => m}>
+                          {(m) => (
+                            <ChipButton
+                              label={m()}
+                              active={op().mode === m()}
+                              onPress={() => updateOp((p) => ({ ...p, mode: m() }))}
+                            />
+                          )}
+                        </Each>
+                      </View>
+                      <FieldInput
+                        label="Items (JSON Array)"
+                        value={op().itemsText}
+                        placeholder='[{"domain": ["example.com"], "action": "reject"}]'
+                        onChange={(v) => updateOp((p) => ({ ...p, itemsText: v }))}
+                        multiline
+                      />
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </View>
+        </If>
+      </View>
     );
   }
 
   const editorPanel = (
     <View style={{ flex: 1, gap: terminal ? 8 : 12 }}>
+      <If when={pendingSwitch()}>
+        {(pending) => (
+          <View
+            testID="module-unsaved-confirm"
+            class="bg-card border border-primary rounded"
+            style={{ padding: 10, gap: 8 }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <StatusBadge label="Unsaved Changes" tone="warn" />
+              <Text class="text-foreground font-semibold">
+                {`Module "${selectedModuleId()}" has unsaved edits. Save before switching?`}
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              <ActionButton
+                label="Save & Switch"
+                variant="primary"
+                onPress={() => {
+                  const target = pending();
+                  if (saveCurrentModuleDraft()) {
+                    executePendingSwitch(target);
+                  }
+                }}
+                testId="btn-module-save-and-switch"
+              />
+              <ActionButton
+                label="Discard Changes"
+                variant="danger"
+                onPress={() => executePendingSwitch(pending())}
+                testId="btn-module-discard-switch"
+              />
+              <ActionButton
+                label="Cancel"
+                variant="secondary"
+                onPress={() => pendingSwitch.set(null)}
+                testId="btn-module-cancel-switch"
+              />
+            </View>
+          </View>
+        )}
+      </If>
+
       <If when={editorError()}>
         {(err) => (
           <View
@@ -2863,7 +3243,14 @@ export function ModulesScreen(props: { store: AppStore }) {
                 gap: 6,
               }}
             >
-              <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 6,
+                }}
+              >
                 <StatusBadge
                   label={
                     res().check.ok
@@ -2917,7 +3304,10 @@ export function ModulesScreen(props: { store: AppStore }) {
                 : "Raw JSONC editor (preserves comments and formatting)"
             }
             actions={
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                <If when={isDirty()}>
+                  <StatusBadge label="Unsaved Changes" tone="warn" testId="badge-module-dirty" />
+                </If>
                 <ChipButton
                   label="Structured"
                   active={editorMode() === "structured"}
@@ -2930,18 +3320,49 @@ export function ModulesScreen(props: { store: AppStore }) {
                   onPress={() => switchEditorMode("raw")}
                   testId="mode-module-raw"
                 />
-                <ActionButton
-                  label="Open in $EDITOR"
-                  variant="secondary"
-                  onPress={() => {
-                    void handleOpenExternalEditor();
-                  }}
-                  testId="btn-open-in-editor"
-                />
+                <If
+                  when={canUseExternalEditor}
+                  else={
+                    <Button
+                      testID="btn-open-in-editor"
+                      accessibilityLabel="Open in $EDITOR"
+                      onPress={() => switchEditorMode("raw")}
+                      class="bg-secondary border-border"
+                      style={{
+                        paddingHorizontal: terminal ? 6 : 11,
+                        paddingVertical: terminal ? 1 : 6,
+                        borderRadius: terminal ? 0 : 6,
+                        borderWidth: terminal ? 0 : 1,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text
+                        class="text-secondary-foreground"
+                        style={{
+                          fontSize: terminal ? 12 : 13,
+                          fontWeight: "500",
+                        }}
+                      >
+                        Edit in Raw JSONC
+                      </Text>
+                    </Button>
+                  }
+                >
+                  <ActionButton
+                    label={openingEditor() ? "Opening $EDITOR..." : "Open in $EDITOR"}
+                    variant="secondary"
+                    disabled={openingEditor()}
+                    onPress={() => {
+                      void handleOpenExternalEditor();
+                    }}
+                    testId="btn-open-in-editor"
+                  />
+                </If>
                 <ActionButton
                   label={checkingProfile() ? "Checking..." : "Check Active Profile"}
                   variant="secondary"
-                  disabled={checkingProfile()}
+                  disabled={checkingProfile() || openingEditor()}
                   onPress={() => {
                     void handleCheckActiveProfile();
                   }}
@@ -2950,58 +3371,81 @@ export function ModulesScreen(props: { store: AppStore }) {
                 <ActionButton
                   label={editorMode() === "structured" ? "Save Module" : "Save Raw JSONC"}
                   variant="primary"
-                  onPress={
-                    editorMode() === "structured" ? handleSaveStructured : handleSaveRaw
-                  }
+                  disabled={openingEditor()}
+                  onPress={() => {
+                    saveCurrentModuleDraft();
+                  }}
                   testId="btn-save-module"
                 />
                 <ActionButton
                   label="Delete"
                   variant="danger"
+                  disabled={openingEditor()}
                   onPress={handleDeleteSelected}
                   testId="btn-delete-module"
                 />
               </View>
             }
           >
-            <If when={editorMode() === "structured"} else={
-              <View style={{ gap: 8 }}>
-                <If when={rawError()}>
-                  {(err) => (
-                    <View
-                      class="bg-destructive/15 border border-destructive rounded"
-                      style={{ padding: 8 }}
-                    >
-                      <Text
-                        class="text-destructive"
-                        style={{ fontFamily: "monospace", fontSize: 12 }}
+            <If
+              when={editorMode() === "structured"}
+              else={
+                <View style={{ gap: 8 }}>
+                  <If when={rawCommentsWarning()}>
+                    {(warnText) => (
+                      <View
+                        class="bg-muted/40 border border-border rounded"
+                        style={{ padding: 8 }}
                       >
-                        {err()}
-                      </Text>
-                    </View>
-                  )}
-                </If>
-                <FieldInput
-                  label={`Verbatim JSONC (${mod().kind}/${mod().id}.jsonc)`}
-                  value={rawJsonc()}
-                  onChange={(v) => rawJsonc.set(v)}
-                  multiline
-                  testId="input-module-raw-jsonc"
-                />
-                <View style={{ flexDirection: "row", gap: 8 }}>
-                  <ActionButton
-                    label="Save Raw JSONC"
-                    variant="primary"
-                    onPress={handleSaveRaw}
+                        <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                          {warnText()}
+                        </Text>
+                      </View>
+                    )}
+                  </If>
+                  <If when={rawError()}>
+                    {(err) => (
+                      <View
+                        class="bg-destructive/15 border border-destructive rounded"
+                        style={{ padding: 8 }}
+                      >
+                        <Text
+                          class="text-destructive"
+                          style={{ fontFamily: "monospace", fontSize: 12 }}
+                        >
+                          {err()}
+                        </Text>
+                      </View>
+                    )}
+                  </If>
+                  <FieldInput
+                    label={`Verbatim JSONC (${mod().kind}/${mod().id}.jsonc)`}
+                    value={rawJsonc()}
+                    onChange={(v) => {
+                      rawJsonc.set(v);
+                      rawOrigin.set("user_raw");
+                      lastRawSyncedStructuredSig.set("");
+                    }}
+                    multiline
+                    testId="input-module-raw-jsonc"
                   />
-                  <ActionButton
-                    label="Reload from Disk"
-                    variant="ghost"
-                    onPress={() => loadRawFromDisk(mod().kind, mod().id)}
-                  />
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    <ActionButton
+                      label="Save Raw JSONC"
+                      variant="primary"
+                      onPress={() => {
+                        handleSaveRaw();
+                      }}
+                    />
+                    <ActionButton
+                      label="Reload from Disk"
+                      variant="ghost"
+                      onPress={handleReloadRawFromDisk}
+                    />
+                  </View>
                 </View>
-              </View>
-            }>
+              }
+            >
               {renderStructuredBody()}
             </If>
           </SectionCard>

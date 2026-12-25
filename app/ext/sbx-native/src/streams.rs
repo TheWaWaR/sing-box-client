@@ -8,6 +8,9 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use nsh_core::prelude::*;
+use sbx_proto::sbxd::InstanceStatus;
+use sbx_proto::singbox::service_status;
+use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::bridge::{DaemonClientError, InstanceClientError, SharedState};
@@ -18,6 +21,7 @@ use crate::dto::{
 
 const RETRY_DELAY: Duration = Duration::from_millis(750);
 const UNAVAILABLE_FALLBACK_DELAY: Duration = Duration::from_secs(5);
+const REMOTE_UNSUPPORTED_RETRY_DELAY: Duration = Duration::from_secs(30);
 const STREAM_INTERVAL_MS: i64 = 1000;
 
 /// Outcome of a single stream attempt used to decide cache invalidation and backoff.
@@ -27,8 +31,6 @@ enum StreamOutcome {
     Eof,
     /// Instance API is unavailable (e.g. stopped) or no target is connected.
     ApiUnavailable,
-    /// Active target is a Remote sing-box API (so `DaemonService` state stream does not apply).
-    RemoteTargetForDaemonState,
     /// Permanent or optional-feature error (`Unimplemented`, `FailedPrecondition`, `PermissionDenied`).
     /// Never clears the shared `InstanceClient` cache; waits for a target/instance transition.
     PermanentUnsupported,
@@ -194,10 +196,19 @@ async fn run_stream_loop(
     tx: mpsc::Sender<String>,
     stopped: Arc<AtomicBool>,
 ) {
+    let mut last_remote_state: Option<(&'static str, String)> = None;
+    let mut remote_gen: Option<u64> = None;
+
     while !stopped.load(Ordering::SeqCst) && !state.is_disposed() && !tx.is_closed() {
         let gen_before = state.target_generation();
+        if remote_gen != Some(gen_before) {
+            remote_gen = Some(gen_before);
+            last_remote_state = None;
+        }
         let outcome = match kind {
-            SubscriptionEvent::State => stream_daemon_state(&state, &tx, &stopped).await,
+            SubscriptionEvent::State => {
+                stream_daemon_state(&state, &tx, &stopped, &mut last_remote_state).await
+            }
             SubscriptionEvent::Status => stream_status(&state, &tx, &stopped).await,
             SubscriptionEvent::Groups => stream_groups(&state, &tx, &stopped).await,
             SubscriptionEvent::Connections => stream_connections(&state, &tx, &stopped).await,
@@ -212,10 +223,16 @@ async fn run_stream_loop(
         }
 
         match outcome {
-            StreamOutcome::RemoteTargetForDaemonState | StreamOutcome::PermanentUnsupported => {
-                // Never clear the shared InstanceClient cache on optional/permanent errors
-                // or while attached to a Remote target; re-check only after a target transition.
-                wait_for_target_change(&state, gen_before, None).await;
+            StreamOutcome::PermanentUnsupported => {
+                // Never clear the shared InstanceClient cache on optional/permanent errors.
+                // On Remote targets, retry periodically with bounded backoff so features enabled
+                // after a remote config reload recover automatically without sleeping forever.
+                let fallback = if state.is_remote_target().await {
+                    Some(REMOTE_UNSUPPORTED_RETRY_DELAY)
+                } else {
+                    None
+                };
+                wait_for_target_change(&state, gen_before, fallback).await;
             }
             StreamOutcome::ApiUnavailable => {
                 // Instance stopped or not yet connected: sleep on target_notify with 5s fallback.
@@ -241,23 +258,263 @@ async fn send_json(tx: &mpsc::Sender<String>, val: serde_json::Value) -> bool {
     }
 }
 
+fn remote_service_status_str(raw: i32) -> &'static str {
+    match service_status::Type::try_from(raw) {
+        Ok(service_status::Type::Starting) => "starting",
+        Ok(service_status::Type::Started) => "running",
+        Ok(service_status::Type::Fatal) => "failed",
+        Ok(service_status::Type::Idle | service_status::Type::Stopping) | Err(_) => "stopped",
+    }
+}
+
+fn remote_instance_state_value(
+    status: &'static str,
+    started_at_unix_ms: i64,
+    last_error: &str,
+) -> serde_json::Value {
+    json!({
+        "status": status,
+        "profileId": "",
+        "compiledHash": "",
+        "pid": 0,
+        "startedAtUnixMs": started_at_unix_ms,
+        "tunActive": false,
+        "systemProxyEnabled": false,
+        "lastError": last_error,
+        "rolledBack": false,
+    })
+}
+
+async fn emit_remote_state_if_changed(
+    tx: &mpsc::Sender<String>,
+    last_remote_state: &mut Option<(&'static str, String)>,
+    status: &'static str,
+    started_at_unix_ms: i64,
+    last_error: String,
+) -> bool {
+    if last_remote_state
+        .as_ref()
+        .is_some_and(|(prev_status, prev_err)| *prev_status == status && *prev_err == last_error)
+    {
+        return true;
+    }
+    *last_remote_state = Some((status, last_error.clone()));
+    send_json(
+        tx,
+        remote_instance_state_value(status, started_at_unix_ms, &last_error),
+    )
+    .await
+}
+
+async fn stream_remote_instance_state(
+    state: &SharedState,
+    tx: &mpsc::Sender<String>,
+    stopped: &AtomicBool,
+    last_remote_state: &mut Option<(&'static str, String)>,
+) -> StreamOutcome {
+    let mut instance = match state.instance_client_rpc().await {
+        Ok(i) => i,
+        Err(err) => {
+            let _ = emit_remote_state_if_changed(
+                tx,
+                last_remote_state,
+                "failed",
+                0,
+                err.to_string(),
+            )
+            .await;
+            return classify_instance_client_error(&err);
+        }
+    };
+
+    let started_at_ms = instance
+        .get_started_at()
+        .await
+        .ok()
+        .map(|s| s.started_at)
+        .unwrap_or(0);
+
+    // Prefer sing-box StartedService.SubscribeServiceStatus when supported by the remote instance.
+    match instance.subscribe_service_status().await {
+        Ok(mut stream) => {
+            while !stopped.load(Ordering::SeqCst) && !state.is_disposed() {
+                match stream.next().await {
+                    Some(Ok(msg)) => {
+                        let mapped = remote_service_status_str(msg.status);
+                        if !emit_remote_state_if_changed(
+                            tx,
+                            last_remote_state,
+                            mapped,
+                            started_at_ms,
+                            msg.error_message,
+                        )
+                        .await
+                        {
+                            return StreamOutcome::Eof;
+                        }
+                    }
+                    Some(Err(status)) if status.code() == tonic::Code::Unimplemented => break,
+                    Some(Err(status)) => {
+                        let disconnect_status =
+                            if status.code() == tonic::Code::Cancelled {
+                                "stopped"
+                            } else {
+                                "failed"
+                            };
+                        let err_msg = if disconnect_status == "failed" {
+                            format!("remote target disconnected: {}", status.message())
+                        } else {
+                            String::new()
+                        };
+                        let _ = emit_remote_state_if_changed(
+                            tx,
+                            last_remote_state,
+                            disconnect_status,
+                            0,
+                            err_msg,
+                        )
+                        .await;
+                        return classify_tonic_status(&status);
+                    }
+                    None => {
+                        let _ = emit_remote_state_if_changed(
+                            tx,
+                            last_remote_state,
+                            "stopped",
+                            0,
+                            String::new(),
+                        )
+                        .await;
+                        return StreamOutcome::Eof;
+                    }
+                }
+            }
+        }
+        Err(sbx_rpc::RpcError::Status(status))
+            if status.code() == tonic::Code::Unimplemented =>
+        {
+            // Fall through to SubscribeStatus liveness monitoring below.
+        }
+        Err(err) => {
+            let _ = emit_remote_state_if_changed(
+                tx,
+                last_remote_state,
+                "failed",
+                0,
+                format!("remote target unreachable: {err}"),
+            )
+            .await;
+            return classify_rpc_error(&err);
+        }
+    }
+
+    // Fallback when SubscribeServiceStatus is unimplemented: treat active SubscribeStatus stream
+    // (or successful GetVersion probe) as "running" until transport disconnects.
+    match instance.subscribe_status(STREAM_INTERVAL_MS).await {
+        Ok(mut stream) => {
+            if !emit_remote_state_if_changed(
+                tx,
+                last_remote_state,
+                "running",
+                started_at_ms,
+                String::new(),
+            )
+            .await
+            {
+                return StreamOutcome::Eof;
+            }
+            while !stopped.load(Ordering::SeqCst) && !state.is_disposed() {
+                match stream.next().await {
+                    Some(Ok(_)) => {
+                        if !emit_remote_state_if_changed(
+                            tx,
+                            last_remote_state,
+                            "running",
+                            started_at_ms,
+                            String::new(),
+                        )
+                        .await
+                        {
+                            return StreamOutcome::Eof;
+                        }
+                    }
+                    Some(Err(status)) => {
+                        let _ = emit_remote_state_if_changed(
+                            tx,
+                            last_remote_state,
+                            "failed",
+                            0,
+                            format!("remote target disconnected: {}", status.message()),
+                        )
+                        .await;
+                        return classify_tonic_status(&status);
+                    }
+                    None => {
+                        let _ = emit_remote_state_if_changed(
+                            tx,
+                            last_remote_state,
+                            "stopped",
+                            0,
+                            String::new(),
+                        )
+                        .await;
+                        return StreamOutcome::Eof;
+                    }
+                }
+            }
+            StreamOutcome::Eof
+        }
+        Err(err) => {
+            let _ = emit_remote_state_if_changed(
+                tx,
+                last_remote_state,
+                "failed",
+                0,
+                format!("remote target unreachable: {err}"),
+            )
+            .await;
+            classify_rpc_error(&err)
+        }
+    }
+}
+
 async fn stream_daemon_state(
     state: &SharedState,
     tx: &mpsc::Sender<String>,
     stopped: &AtomicBool,
+    last_remote_state: &mut Option<(&'static str, String)>,
 ) -> StreamOutcome {
     let mut daemon = match state.daemon_client_typed().await {
         Ok(d) => d,
-        Err(DaemonClientError::RemoteTarget) => return StreamOutcome::RemoteTargetForDaemonState,
+        Err(DaemonClientError::RemoteTarget) => {
+            return stream_remote_instance_state(state, tx, stopped, last_remote_state).await;
+        }
         Err(DaemonClientError::NoTarget) => return StreamOutcome::ApiUnavailable,
     };
     let mut stream = match daemon.subscribe_instance_state().await {
         Ok(s) => s,
         Err(err) => return classify_rpc_error(&err),
     };
+    let mut last_instance_sig: Option<(i32, u32)> = None;
     while !stopped.load(Ordering::SeqCst) && !state.is_disposed() {
         match stream.next().await {
             Some(Ok(msg)) => {
+                let sig = (msg.status, msg.pid);
+                match last_instance_sig {
+                    Some(prev) if prev != sig => {
+                        // Instance status or PID changed (e.g. external start/reload/stop):
+                        // clear cached local InstanceClient and wake all telemetry streams immediately.
+                        state.clear_local_instance_cache().await;
+                    }
+                    None if msg.status == InstanceStatus::Running as i32
+                        && !state.has_cached_local_instance().await =>
+                    {
+                        state.notify_target_waiters();
+                    }
+                    _ => {}
+                }
+                last_instance_sig = Some(sig);
+
                 if !send_json(tx, instance_state_to_value(&msg)).await {
                     return StreamOutcome::Eof;
                 }
@@ -495,6 +752,22 @@ mod tests {
         assert_eq!(
             classify_rpc_error(&sbx_rpc::RpcError::ApiUnavailable),
             StreamOutcome::ApiUnavailable
+        );
+        assert_eq!(
+            remote_service_status_str(service_status::Type::Started as i32),
+            "running"
+        );
+        assert_eq!(
+            remote_service_status_str(service_status::Type::Starting as i32),
+            "starting"
+        );
+        assert_eq!(
+            remote_service_status_str(service_status::Type::Fatal as i32),
+            "failed"
+        );
+        assert_eq!(
+            remote_service_status_str(service_status::Type::Idle as i32),
+            "stopped"
         );
     }
 }

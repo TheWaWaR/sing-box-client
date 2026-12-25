@@ -258,11 +258,24 @@ mod unix_impl {
     pub struct PeerAuthUnixIncoming {
         listener: UnixListener,
         policy: PeerAuthPolicy,
+        on_peer_uid: Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>,
     }
 
     impl PeerAuthUnixIncoming {
         pub fn new(listener: UnixListener, policy: PeerAuthPolicy) -> Self {
-            Self { listener, policy }
+            Self {
+                listener,
+                policy,
+                on_peer_uid: None,
+            }
+        }
+
+        pub fn with_peer_uid_observer(
+            mut self,
+            observer: std::sync::Arc<dyn Fn(u32) + Send + Sync>,
+        ) -> Self {
+            self.on_peer_uid = Some(observer);
+            self
         }
 
         pub fn policy(&self) -> PeerAuthPolicy {
@@ -282,6 +295,11 @@ mod unix_impl {
                     Poll::Ready(Ok((stream, _addr))) => {
                         match verify_unix_peer(&stream, this.policy) {
                             Ok(peer) => {
+                                if peer.uid > 0
+                                    && let Some(ref obs) = this.on_peer_uid
+                                {
+                                    obs(peer.uid);
+                                }
                                 tracing::debug!(
                                     uid = peer.uid,
                                     gid = peer.gid,
@@ -459,13 +477,25 @@ mod windows_impl {
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use tonic::transport::server::Connected;
 
+    use std::os::windows::io::AsRawHandle;
+
+    #[derive(Debug, Clone, Default)]
+    pub struct WindowsPipeConnectInfo {
+        pub client_sid: Option<String>,
+    }
+
     /// Wrapper around `NamedPipeServer` implementing `tonic::transport::server::Connected`.
-    pub struct AuthenticatedNamedPipe(NamedPipeServer);
+    pub struct AuthenticatedNamedPipe {
+        inner: NamedPipeServer,
+        connect_info: WindowsPipeConnectInfo,
+    }
 
     impl Connected for AuthenticatedNamedPipe {
-        type ConnectInfo = ();
+        type ConnectInfo = WindowsPipeConnectInfo;
 
-        fn connect_info(&self) -> Self::ConnectInfo {}
+        fn connect_info(&self) -> Self::ConnectInfo {
+            self.connect_info.clone()
+        }
     }
 
     impl AsyncRead for AuthenticatedNamedPipe {
@@ -474,7 +504,7 @@ mod windows_impl {
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_read(cx, buf)
+            Pin::new(&mut self.inner).poll_read(cx, buf)
         }
     }
 
@@ -484,15 +514,15 @@ mod windows_impl {
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.0).poll_write(cx, buf)
+            Pin::new(&mut self.inner).poll_write(cx, buf)
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_flush(cx)
+            Pin::new(&mut self.inner).poll_flush(cx)
         }
 
         fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_shutdown(cx)
+            Pin::new(&mut self.inner).poll_shutdown(cx)
         }
     }
 
@@ -594,15 +624,23 @@ mod windows_impl {
             loop {
                 server.connect().await?;
                 let connected = server;
+                let client_sid = crate::platform::windows::query_named_pipe_client_sid(
+                    connected.as_raw_handle().cast(),
+                );
                 server = create_pipe_instance(&pipe_name, false, policy)?;
-                yield AuthenticatedNamedPipe(connected);
+                yield AuthenticatedNamedPipe {
+                    inner: connected,
+                    connect_info: WindowsPipeConnectInfo { client_sid },
+                };
             }
         })
     }
 }
 
 #[cfg(windows)]
-pub use windows_impl::{AuthenticatedNamedPipe, windows_named_pipe_incoming};
+pub use windows_impl::{
+    AuthenticatedNamedPipe, WindowsPipeConnectInfo, windows_named_pipe_incoming,
+};
 
 /// Removes a stale socket file during clean shutdown (no-op on Windows named pipes).
 pub fn cleanup_socket(path: &Path) {

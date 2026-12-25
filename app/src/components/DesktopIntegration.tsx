@@ -1,4 +1,4 @@
-import { cleanup, effect, UrlScheme } from "nsh";
+import { appInfo, cleanup, computed, effect, UrlScheme } from "nsh";
 import {
   Application,
   currentWindow,
@@ -9,7 +9,28 @@ import {
   type WindowRef,
 } from "nsh/desktop";
 import type { AppStore } from "../state";
-import type { InstanceStatusKind } from "../types";
+import { splitNamespacedTag, type InstanceStatusKind } from "../types";
+
+const MAX_TRAY_GROUP_ITEMS = 18;
+
+interface TraySelectorSnapshot {
+  tag: string;
+  selected: string;
+  totalCount: number;
+  visibleTags: string[];
+}
+
+function reportGuiAutostartError(store: AppStore, err: unknown): void {
+  let isDevBuild = false;
+  try {
+    isDevBuild = appInfo().development;
+  } catch {
+    isDevBuild = false;
+  }
+  if (!isDevBuild) {
+    store.showError(`Failed to update GUI launch-at-login: ${String(err)}`);
+  }
+}
 
 const ALLOWED_DEEP_LINK_ACTIONS: Record<string, true> = {
   "import-remote-profile": true,
@@ -207,24 +228,84 @@ export function installDesktopIntegration(store: AppStore): () => void {
     }
   });
 
-  // Sync launch-at-login safely (swallowing errors under `nsh run`)
-  let lastAutostart = store.settings().gui_autostart;
+  // F-8: Reconcile OS launch-at-login state on GUI startup so changes toggled from TUI
+  // (`--target tui`) take effect on the next GUI launch, surfacing errors in non-dev builds.
+  const initialAutostart = store.settings().gui_autostart;
+  void Application.launchAtLogin()
+    .then((osAutostart) => {
+      if (disposed || osAutostart === initialAutostart) return;
+      return Application.setLaunchAtLogin(initialAutostart);
+    })
+    .catch((err) => {
+      if (!disposed) {
+        reportGuiAutostartError(store, err);
+      }
+    });
+
+  let lastAutostart = initialAutostart;
   effect(() => {
     const autostart = store.settings().gui_autostart;
     if (disposed) return;
     if (lastAutostart === autostart) return;
     lastAutostart = autostart;
-    void Application.setLaunchAtLogin(autostart).catch(() => {
-      // Expected under `nsh run` or unsigned development builds
+    void Application.setLaunchAtLogin(autostart).catch((err) => {
+      if (!disposed) {
+        reportGuiAutostartError(store, err);
+      }
     });
   });
+
+  // F-9: Project tray selector group structurally (excluding fluctuating urlTestDelay ping values
+  // and capping submenu items) so latency checks never trigger full DBus / NSStatusItem rebuilds.
+  const trayPrimarySelector = computed<TraySelectorSnapshot | null>(
+    () => {
+      const primary = store.groups().find((g) => g.selectable && g.items.length > 0);
+      if (!primary) return null;
+      const allTags = primary.items.map((item) => item.tag);
+      let visibleTags = allTags.slice(0, MAX_TRAY_GROUP_ITEMS);
+      if (
+        primary.selected &&
+        allTags.includes(primary.selected) &&
+        !visibleTags.includes(primary.selected)
+      ) {
+        visibleTags = [
+          ...visibleTags.slice(0, MAX_TRAY_GROUP_ITEMS - 1),
+          primary.selected,
+        ];
+      }
+      return {
+        tag: primary.tag,
+        selected: primary.selected,
+        totalCount: allTags.length,
+        visibleTags,
+      };
+    },
+    {
+      equals: (prev, next) => {
+        if (prev === next) return true;
+        if (!prev || !next) return false;
+        if (
+          prev.tag !== next.tag ||
+          prev.selected !== next.selected ||
+          prev.totalCount !== next.totalCount ||
+          prev.visibleTags.length !== next.visibleTags.length
+        ) {
+          return false;
+        }
+        for (let i = 0; i < prev.visibleTags.length; i += 1) {
+          if (prev.visibleTags[i] !== next.visibleTags[i]) return false;
+        }
+        return true;
+      },
+    },
+  );
 
   // Sync system tray menu with live runtime signals
   effect(() => {
     const state = store.instanceState();
     const profiles = store.profiles();
     const clashMode = store.clashMode();
-    const groups = store.groups();
+    const primarySelector = trayPrimarySelector();
     const proxy = store.systemProxy();
     const busy = store.busy();
     const settings = store.settings();
@@ -271,20 +352,31 @@ export function installDesktopIntegration(store: AppStore): () => void {
       },
     }));
 
-    const primarySelector = groups.find(
-      (g) => g.selectable && g.items.length > 0,
-    );
     const selectorSubmenu: MenuItem[] = primarySelector
-      ? primarySelector.items.map((item) => ({
-          label:
-            item.urlTestDelay > 0
-              ? `${item.tag} (${item.urlTestDelay}ms)`
-              : item.tag,
-          checked: item.tag === primarySelector.selected,
-          onSelect: () => {
-            void store.selectOutbound(primarySelector.tag, item.tag);
+      ? [
+          ...primarySelector.visibleTags.map((tag): MenuItem => {
+            const parts = splitNamespacedTag(tag);
+            const displayLabel = parts.source ? `${parts.label} [${parts.source}]` : parts.label;
+            return {
+              label: displayLabel,
+              checked: tag === primarySelector.selected,
+              onSelect: () => {
+                void store.selectOutbound(primarySelector.tag, tag);
+              },
+            };
+          }),
+          { type: "separator" },
+          {
+            label:
+              primarySelector.totalCount > primarySelector.visibleTags.length
+                ? `Open Groups... (${primarySelector.totalCount} nodes)`
+                : "Open Groups...",
+            onSelect: () => {
+              store.screen.set("groups");
+              showMainWindow();
+            },
           },
-        }))
+        ]
       : [];
 
     const menu: Array<MenuItem | false> = [
@@ -323,7 +415,7 @@ export function installDesktopIntegration(store: AppStore): () => void {
         label: `Clash Mode (${clashMode.currentMode || "default"})`,
         submenu: clashModeSubmenu,
       },
-      primarySelector !== undefined &&
+      primarySelector !== null &&
         selectorSubmenu.length > 0 && {
           label: `Group: ${primarySelector.tag}`,
           submenu: selectorSubmenu,

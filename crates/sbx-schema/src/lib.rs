@@ -11,6 +11,9 @@ use thiserror::Error;
 /// Minimum supported sing-box version baseline (ADR-0001).
 pub const MIN_SING_BOX_VERSION: (u64, u64, u64) = (1, 14, 0);
 
+/// Minimum sing-box version required for `tls.certificate_sha256`.
+pub const MIN_CERT_SHA256_VERSION: (u64, u64, u64) = (1, 15, 0);
+
 #[derive(Debug, Error)]
 pub enum SchemaError {
     #[error("invalid JSON schema: {0}")]
@@ -80,24 +83,60 @@ pub fn parse_sing_box_version(output: &str) -> Result<ParsedSingBoxVersion, Sche
 /// Wrapper around a compiled Draft 2020-12 JSON Schema emitted by `sing-box schema`.
 pub struct SingBoxSchemaValidator {
     validator: jsonschema::Validator,
+    target_version: Option<Version>,
 }
 
 impl SingBoxSchemaValidator {
     pub fn from_schema_value(schema: &Value) -> Result<Self, SchemaError> {
         let validator = jsonschema::validator_for(schema)
             .map_err(|e| SchemaError::InvalidSchema(e.to_string()))?;
-        Ok(Self { validator })
+        Ok(Self {
+            validator,
+            target_version: None,
+        })
+    }
+
+    pub fn with_target_version(mut self, target_version: Version) -> Self {
+        self.target_version = Some(target_version);
+        self
     }
 
     pub fn validate(&self, instance: &Value) -> Vec<SchemaIssue> {
-        self.validator
+        let mut issues: Vec<SchemaIssue> = self
+            .validator
             .iter_errors(instance)
             .map(|e| SchemaIssue {
                 pointer: e.instance_path.to_string(),
                 message: e.to_string(),
                 deprecated: false,
             })
-            .collect()
+            .collect();
+        if let Some(ver) = &self.target_version {
+            for compat_issue in check_version_compatibility(instance, ver) {
+                if !issues.iter().any(|existing| existing.pointer == compat_issue.pointer) {
+                    issues.push(compat_issue);
+                }
+            }
+        }
+        issues
+    }
+
+    pub fn validate_for_version(&self, instance: &Value, target_version: &Version) -> Vec<SchemaIssue> {
+        let mut issues: Vec<SchemaIssue> = self
+            .validator
+            .iter_errors(instance)
+            .map(|e| SchemaIssue {
+                pointer: e.instance_path.to_string(),
+                message: e.to_string(),
+                deprecated: false,
+            })
+            .collect();
+        for compat_issue in check_version_compatibility(instance, target_version) {
+            if !issues.iter().any(|existing| existing.pointer == compat_issue.pointer) {
+                issues.push(compat_issue);
+            }
+        }
+        issues
     }
 }
 
@@ -147,7 +186,89 @@ pub fn load_schema_from_binary(binary_path: &Path) -> Result<SingBoxSchemaValida
     }
     let schema: Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| SchemaError::InvalidSchema(format!("failed to parse schema JSON: {e}")))?;
-    SingBoxSchemaValidator::from_schema_value(&schema)
+    let mut validator = SingBoxSchemaValidator::from_schema_value(&schema)?;
+    if let Ok(probed) = probe_sing_box_binary(binary_path)
+        && let Ok(ver) = Version::parse(&probed.semver)
+    {
+        validator = validator.with_target_version(ver);
+    }
+    Ok(validator)
+}
+
+/// Checks version-gated sing-box configuration fields against a target `sing-box` version.
+///
+/// Specifically, `tls.certificate_sha256` was introduced in `sing-box >= 1.15.0` and is
+/// rejected by `sing-box 1.14.x` with `unknown field "certificate_sha256"`.
+pub fn check_version_compatibility(config: &Value, target_version: &Version) -> Vec<SchemaIssue> {
+    let mut issues = Vec::new();
+    let supports_cert_sha256 = (target_version.major, target_version.minor)
+        >= (MIN_CERT_SHA256_VERSION.0, MIN_CERT_SHA256_VERSION.1);
+    if !supports_cert_sha256 {
+        collect_tls_certificate_sha256_issues(config, "", &mut issues);
+    }
+    issues
+}
+
+/// Convenience wrapper parsing `target_semver` (e.g. `"1.14.2"` or `"sing-box version 1.14.2"`)
+/// before running [`check_version_compatibility`].
+pub fn check_version_compatibility_str(
+    config: &Value,
+    target_version_str: &str,
+) -> Result<Vec<SchemaIssue>, SchemaError> {
+    let trimmed = target_version_str.trim();
+    let version = if trimmed.starts_with("sing-box version") {
+        let parsed = parse_sing_box_version(trimmed)?;
+        Version::parse(&parsed.semver)
+            .map_err(|_| SchemaError::InvalidVersion(parsed.semver))?
+    } else {
+        Version::parse(trimmed)
+            .map_err(|_| SchemaError::InvalidVersion(trimmed.to_owned()))?
+    };
+    Ok(check_version_compatibility(config, &version))
+}
+
+fn collect_tls_certificate_sha256_issues(
+    value: &Value,
+    pointer: &str,
+    issues: &mut Vec<SchemaIssue>,
+) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let child_ptr = format!("{pointer}/{}", escape_json_pointer_token(k));
+                if k == "tls"
+                    && let Some(tls_obj) = v.as_object()
+                    && has_non_null(tls_obj, "certificate_sha256")
+                {
+                    issues.push(SchemaIssue {
+                        pointer: format!("{child_ptr}/certificate_sha256"),
+                        message: "tls.certificate_sha256 requires sing-box >= 1.15.0".to_owned(),
+                        deprecated: false,
+                    });
+                }
+                collect_tls_certificate_sha256_issues(v, &child_ptr, issues);
+            }
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                let child_ptr = format!("{pointer}/{idx}");
+                collect_tls_certificate_sha256_issues(item, &child_ptr, issues);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn escape_json_pointer_token(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    for ch in token.chars() {
+        match ch {
+            '~' => out.push_str("~0"),
+            '/' => out.push_str("~1"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Rejects Tier 3 pre-1.14 deprecated sing-box fields/types (ADR-0001).
@@ -209,7 +330,13 @@ pub fn check_tier3_deprecated(config: &Value) -> Vec<SchemaIssue> {
         }
         if let Some(servers) = dns.get("servers").and_then(Value::as_array) {
             for (idx, srv) in servers.iter().enumerate() {
-                if let Some(srv_obj) = srv.as_object() {
+                if srv.is_string() {
+                    push_deprecated(
+                        &mut issues,
+                        format!("/dns/servers/{idx}"),
+                        "legacy string DNS server format is deprecated in sing-box >= 1.14; use typed DNS server objects instead",
+                    );
+                } else if let Some(srv_obj) = srv.as_object() {
                     let has_type = srv_obj
                         .get("type")
                         .and_then(Value::as_str)
@@ -286,13 +413,13 @@ pub fn check_tier3_deprecated(config: &Value) -> Vec<SchemaIssue> {
         }
     }
 
-    // 4. outbounds[*] deprecated types
+    // 4. outbounds[*] deprecated types & fields, plus endpoints[*] deprecated fields
     if let Some(outbounds) = root.get("outbounds").and_then(Value::as_array) {
         for (idx, outbound) in outbounds.iter().enumerate() {
-            if let Some(ty) = outbound
-                .as_object()
-                .and_then(|o| o.get("type"))
-                .and_then(Value::as_str)
+            let Some(obj) = outbound.as_object() else {
+                continue;
+            };
+            if let Some(ty) = obj.get("type").and_then(Value::as_str)
                 && matches!(ty, "block" | "dns" | "wireguard")
             {
                 push_deprecated(
@@ -301,6 +428,28 @@ pub fn check_tier3_deprecated(config: &Value) -> Vec<SchemaIssue> {
                     format!(
                         "outbound type `{ty}` is deprecated in sing-box >= 1.14 (use route actions or endpoints instead)"
                     ),
+                );
+            }
+            if has_non_null(obj, "domain_strategy") {
+                push_deprecated(
+                    &mut issues,
+                    format!("/outbounds/{idx}/domain_strategy"),
+                    "outbounds[].domain_strategy is deprecated in sing-box >= 1.14; use domain_resolver instead",
+                );
+            }
+        }
+    }
+
+    if let Some(endpoints) = root.get("endpoints").and_then(Value::as_array) {
+        for (idx, endpoint) in endpoints.iter().enumerate() {
+            let Some(obj) = endpoint.as_object() else {
+                continue;
+            };
+            if has_non_null(obj, "domain_strategy") {
+                push_deprecated(
+                    &mut issues,
+                    format!("/endpoints/{idx}/domain_strategy"),
+                    "endpoints[].domain_strategy is deprecated in sing-box >= 1.14; use domain_resolver instead",
                 );
             }
         }
@@ -742,5 +891,109 @@ mod tests {
             ]
         });
         assert!(!validator.validate(&invalid_cfg).is_empty());
+    }
+
+    #[test]
+    fn tier3_rejects_outbound_and_endpoint_domain_strategy_and_string_dns_servers() {
+        let cfg = json!({
+            "dns": {
+                "servers": [
+                    "https://1.1.1.1/dns-query",
+                    "local",
+                    { "type": "local", "tag": "dns-local" }
+                ]
+            },
+            "outbounds": [
+                {
+                    "type": "vless",
+                    "tag": "v1",
+                    "server": "example.com",
+                    "server_port": 443,
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "domain_strategy": "prefer_ipv4"
+                },
+                {
+                    "type": "direct",
+                    "tag": "direct"
+                }
+            ],
+            "endpoints": [
+                {
+                    "type": "wireguard",
+                    "tag": "wg-0",
+                    "domain_strategy": "ipv4_only"
+                }
+            ]
+        });
+
+        let issues = check_tier3_deprecated(&cfg);
+        let pointers: Vec<&str> = issues.iter().map(|i| i.pointer.as_str()).collect();
+        assert!(issues.iter().all(|i| i.deprecated));
+        assert!(pointers.contains(&"/dns/servers/0"));
+        assert!(pointers.contains(&"/dns/servers/1"));
+        assert!(!pointers.contains(&"/dns/servers/2"));
+        assert!(pointers.contains(&"/outbounds/0/domain_strategy"));
+        assert!(pointers.contains(&"/endpoints/0/domain_strategy"));
+        assert_eq!(issues.len(), 4);
+    }
+
+    #[test]
+    fn version_gated_certificate_sha256_rejected_below_1_15_and_allowed_on_1_15() {
+        let cfg = json!({
+            "inbounds": [
+                {
+                    "type": "mixed",
+                    "tag": "in-0",
+                    "tls": {
+                        "enabled": true,
+                        "certificate_sha256": ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+                    }
+                }
+            ],
+            "outbounds": [
+                {
+                    "type": "hysteria2",
+                    "tag": "hy2-0",
+                    "server": "example.com",
+                    "server_port": 443,
+                    "password": "pw",
+                    "tls": {
+                        "enabled": true,
+                        "certificate_sha256": ["BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="]
+                    }
+                }
+            ]
+        });
+
+        let v114 = Version::new(1, 14, 3);
+        let issues_114 = check_version_compatibility(&cfg, &v114);
+        assert_eq!(issues_114.len(), 2);
+        assert!(issues_114.iter().all(|i| !i.deprecated));
+        assert!(
+            issues_114
+                .iter()
+                .all(|i| i.message.contains("tls.certificate_sha256 requires sing-box >= 1.15.0"))
+        );
+        let ptrs: Vec<&str> = issues_114.iter().map(|i| i.pointer.as_str()).collect();
+        assert!(ptrs.contains(&"/inbounds/0/tls/certificate_sha256"));
+        assert!(ptrs.contains(&"/outbounds/0/tls/certificate_sha256"));
+
+        let via_str = check_version_compatibility_str(&cfg, "1.14.0").unwrap();
+        assert_eq!(via_str, issues_114);
+
+        // 1.15.0-alpha.9 and 1.15.0 both support tls.certificate_sha256
+        assert!(
+            check_version_compatibility(&cfg, &Version::parse("1.15.0-alpha.9").unwrap())
+                .is_empty()
+        );
+        assert!(check_version_compatibility(&cfg, &Version::new(1, 15, 0)).is_empty());
+
+        // SingBoxSchemaValidator with target_version < 1.15.0 also emits the issue
+        let permissive_schema = json!({ "type": "object" });
+        let validator_114 = SingBoxSchemaValidator::from_schema_value(&permissive_schema)
+            .unwrap()
+            .with_target_version(Version::new(1, 14, 0));
+        let val_issues = validator_114.validate(&cfg);
+        assert_eq!(val_issues.len(), 2);
     }
 }

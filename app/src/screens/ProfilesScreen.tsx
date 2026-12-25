@@ -1,5 +1,5 @@
-import { Clipboard, computed, Scroll, signal, Text, View } from "nsh";
-import type { CheckResultJs, CompileResultJs } from "sbx-native";
+import { Clipboard, computed, Scroll, Text, View } from "nsh";
+import type { CompileResultJs } from "sbx-native";
 import {
   ActionButton,
   ChipButton,
@@ -19,6 +19,12 @@ import {
   type SourceOrigin,
   type SystemProxyIntent,
 } from "../types";
+import {
+  getProfilesDraftSession,
+  parseJsoncObject,
+  redactCompiledJson,
+  type ProfilesPendingSwitch,
+} from "./authoringDrafts";
 
 interface DeprecatedSchemaIssue {
   pointer: string;
@@ -31,6 +37,19 @@ interface DiffLine {
   text: string;
 }
 
+interface NumberedLine {
+  lineNumber: number;
+  text: string;
+}
+
+interface DraftCompileCapableStore {
+  compileProfileDraft?: (profileJson: string) => CompileResultJs;
+}
+
+interface DraftCompileCapableClient {
+  compileProfileDraft?: (profileJson: string) => CompileResultJs;
+}
+
 const KIND_LABELS: Record<ModuleKind, string> = {
   ingress: "Ingress",
   groups: "Groups",
@@ -39,43 +58,6 @@ const KIND_LABELS: Record<ModuleKind, string> = {
   infra: "Infra",
   patch: "Patch",
 };
-
-const SENSITIVE_JSON_KEYS: Record<string, true> = {
-  password: true,
-  uuid: true,
-  private_key: true,
-  secret: true,
-  token: true,
-  key: true,
-  pre_shared_key: true,
-};
-
-function redactSensitiveValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => redactSensitiveValue(item));
-  }
-  if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_JSON_KEYS[k.toLowerCase()] && v !== null && v !== undefined && v !== "") {
-        out[k] = "<redacted>";
-      } else {
-        out[k] = redactSensitiveValue(v);
-      }
-    }
-    return out;
-  }
-  return value;
-}
-
-function redactCompiledJson(rawJson: string): string {
-  try {
-    const parsed: unknown = JSON.parse(rawJson);
-    return JSON.stringify(redactSensitiveValue(parsed), null, 2);
-  } catch {
-    return rawJson;
-  }
-}
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -104,10 +86,10 @@ function toggleString(list: readonly string[], value: string): string[] {
   return [...list, value];
 }
 
-
 /**
- * Deterministic line diff with bounded DP table and unchanged-block collapsing
- * so both wide GUI and compact TUI render cleanly without lag.
+ * Deterministic line diff with bounded DP table, linear O(N) anchor matching for
+ * multi-thousand-line configs, and unchanged-block collapsing so both GUI and TUI
+ * compute diffs instantaneously without lag.
  */
 function computeLineDiff(previousText: string, currentText: string): DiffLine[] {
   if (previousText === currentText) {
@@ -143,10 +125,10 @@ function computeLineDiff(previousText: string, currentText: string): DiffLine[] 
     for (let i = m - 1; i >= 0; i -= 1) {
       for (let j = n - 1; j >= 0; j -= 1) {
         if (midA[i] === midB[j]) {
-          dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)] + 1;
+          dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)]! + 1;
         } else {
-          const down = dp[(i + 1) * stride + j];
-          const right = dp[i * stride + (j + 1)];
+          const down = dp[(i + 1) * stride + j]!;
+          const right = dp[i * stride + (j + 1)]!;
           dp[i * stride + j] = down >= right ? down : right;
         }
       }
@@ -158,7 +140,7 @@ function computeLineDiff(previousText: string, currentText: string): DiffLine[] 
         raw.push({ kind: "context", text: midA[i] ?? "" });
         i += 1;
         j += 1;
-      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+      } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + (j + 1)]!) {
         raw.push({ kind: "del", text: midA[i] ?? "" });
         i += 1;
       } else {
@@ -175,11 +157,54 @@ function computeLineDiff(previousText: string, currentText: string): DiffLine[] 
       j += 1;
     }
   } else {
-    for (const line of midA) {
-      raw.push({ kind: "del", text: line });
+    // Bounded-lookahead linear sync for multi-thousand-line configs so diff calculation stays O(N).
+    let i = 0;
+    let j = 0;
+    const LOOKAHEAD = 16;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        raw.push({ kind: "context", text: midA[i] ?? "" });
+        i += 1;
+        j += 1;
+        continue;
+      }
+      let matchInB = -1;
+      let matchInA = -1;
+      const maxK = Math.min(LOOKAHEAD, Math.max(m - i, n - j));
+      for (let k = 1; k <= maxK; k += 1) {
+        if (j + k < n && midA[i] === midB[j + k]) {
+          matchInB = j + k;
+          break;
+        }
+        if (i + k < m && midA[i + k] === midB[j]) {
+          matchInA = i + k;
+          break;
+        }
+      }
+      if (matchInB !== -1) {
+        while (j < matchInB) {
+          raw.push({ kind: "add", text: midB[j] ?? "" });
+          j += 1;
+        }
+      } else if (matchInA !== -1) {
+        while (i < matchInA) {
+          raw.push({ kind: "del", text: midA[i] ?? "" });
+          i += 1;
+        }
+      } else {
+        raw.push({ kind: "del", text: midA[i] ?? "" });
+        raw.push({ kind: "add", text: midB[j] ?? "" });
+        i += 1;
+        j += 1;
+      }
     }
-    for (const line of midB) {
-      raw.push({ kind: "add", text: line });
+    while (i < m) {
+      raw.push({ kind: "del", text: midA[i] ?? "" });
+      i += 1;
+    }
+    while (j < n) {
+      raw.push({ kind: "add", text: midB[j] ?? "" });
+      j += 1;
     }
   }
 
@@ -227,44 +252,74 @@ function computeLineDiff(previousText: string, currentText: string): DiffLine[] 
 export function ProfilesScreen(props: { store: AppStore }) {
   const store = props.store;
   const terminal = isTerminal();
+  const previewWindowSize = terminal ? 80 : 160;
 
-  const selectedId = signal<string>("");
-  const createFormMode = signal<"none" | "composed" | "passthrough">("none");
-
-  // New composed profile form
-  const newId = signal("");
-  const newName = signal("");
-  const newNotes = signal("");
-
-  // Import passthrough form
-  const importId = signal("");
-  const importName = signal("");
-  const importRawJson = signal("");
-
-  // Active profile editor draft signals
-  const draftMode = signal<"composed" | "passthrough">("composed");
-  const draftName = signal("");
-  const draftNotes = signal("");
-  const draftSources = signal<string[]>([]);
-  const draftModules = signal<ModuleRef[]>([]);
-  const draftOverlayModules = signal<ModuleRef[]>([]);
-  const draftPassthroughJson = signal("{}");
-  const editorError = signal<string | null>(null);
-
-  // Compile, Diff & Verify signals
-  const compileResult = signal<CompileResultJs | null>(null);
-  const checkResult = signal<CheckResultJs | null>(null);
-  const attributedOrigin = signal<SourceOrigin | null>(null);
-  const previewTab = signal<"json" | "diff">("json");
-  const checking = signal(false);
+  const session = getProfilesDraftSession(store);
+  const {
+    selectedId,
+    createFormMode,
+    pendingSwitch,
+    cleanProfileSig,
+    compiledDraftSig,
+    newId,
+    newName,
+    newNotes,
+    importId,
+    importName,
+    importRawJson,
+    draftMode,
+    draftName,
+    draftNotes,
+    draftSources,
+    draftModules,
+    draftOverlayModules,
+    draftPassthroughJson,
+    editorError,
+    compileResult,
+    checkResult,
+    attributedOrigin,
+    previewTab,
+    checking,
+    jsonWindowStart,
+    jsonSearchQuery,
+    diffWindowStart,
+  } = session;
 
   const selectedProfile = computed<ProfileRecord | null>(() => {
     const id = selectedId();
     return store.profiles().find((p) => p.id === id) ?? null;
   });
 
-  function loadDraftFromProfile(profile: ProfileRecord) {
+  function computeProfileSignature(): string {
+    return JSON.stringify([
+      selectedId(),
+      draftMode(),
+      draftName(),
+      draftNotes(),
+      draftSources(),
+      draftModules(),
+      draftOverlayModules(),
+      draftPassthroughJson(),
+    ]);
+  }
+
+  const isDirty = computed(() => {
+    if (!selectedProfile()) return false;
+    return computeProfileSignature() !== cleanProfileSig();
+  });
+
+  function invalidateCompileOutputs() {
+    compileResult.set(null);
+    checkResult.set(null);
+    attributedOrigin.set(null);
+    compiledDraftSig.set("");
+    jsonWindowStart.set(0);
+    diffWindowStart.set(0);
+  }
+
+  function loadCleanProfile(profile: ProfileRecord) {
     editorError.set(null);
+    pendingSwitch.set(null);
     draftMode.set(profile.mode);
     draftName.set(profile.name);
     draftNotes.set(profile.notes ?? "");
@@ -279,23 +334,102 @@ export function ProfilesScreen(props: { store: AppStore }) {
       draftOverlayModules.set(profile.overlay_modules.map((m) => ({ kind: m.kind, id: m.id })));
       draftPassthroughJson.set(JSON.stringify(profile.config, null, 2));
     }
+    cleanProfileSig.set(computeProfileSignature());
   }
 
-  function selectProfile(profile: ProfileRecord) {
+  function selectProfileImmediate(profile: ProfileRecord) {
     selectedId.set(profile.id);
-    loadDraftFromProfile(profile);
-    compileResult.set(null);
-    checkResult.set(null);
-    attributedOrigin.set(null);
+    loadCleanProfile(profile);
+    invalidateCompileOutputs();
+    jsonSearchQuery.set("");
     previewTab.set("json");
   }
 
-  const initialProfiles = store.profiles();
-  if (initialProfiles.length > 0) {
-    const preferred =
-      initialProfiles.find((p) => p.id === store.settings().active_profile_id) ??
-      initialProfiles[0]!;
-    selectProfile(preferred);
+  function requestSelectProfile(profile: ProfileRecord) {
+    if (selectedId() === profile.id) {
+      pendingSwitch.set(null);
+      return;
+    }
+    if (isDirty()) {
+      pendingSwitch.set({ type: "select_profile", profileId: profile.id });
+      return;
+    }
+    selectProfileImmediate(profile);
+  }
+
+  function requestToggleCreateForm(mode: "composed" | "passthrough") {
+    if (createFormMode() === mode) {
+      createFormMode.set("none");
+      pendingSwitch.set(null);
+      return;
+    }
+    if (isDirty()) {
+      pendingSwitch.set({ type: "open_create_form", mode });
+      return;
+    }
+    createFormMode.set(mode);
+  }
+
+  function executePendingSwitch(target: ProfilesPendingSwitch) {
+    pendingSwitch.set(null);
+    if (target.type === "select_profile") {
+      const found = store.profiles().find((p) => p.id === target.profileId);
+      if (found) {
+        selectProfileImmediate(found);
+      }
+    } else {
+      createFormMode.set(target.mode);
+    }
+  }
+
+  // Initialize once per AppStore session; preserve active drafts across tab switches & modals (F-3).
+  if (!session.initialized) {
+    session.initialized = true;
+    const initialProfiles = store.profiles();
+    if (initialProfiles.length > 0) {
+      const preferred =
+        initialProfiles.find((p) => p.id === store.settings().active_profile_id) ??
+        initialProfiles[0]!;
+      selectProfileImmediate(preferred);
+    }
+  } else if (!selectedProfile() && createFormMode() === "none") {
+    const remaining = store.profiles();
+    if (remaining.length > 0) {
+      const preferred =
+        remaining.find((p) => p.id === store.settings().active_profile_id) ?? remaining[0]!;
+      selectProfileImmediate(preferred);
+    }
+  }
+
+  // Draft field mutators immediately invalidate stale compileResult & attributedOrigin (F-2).
+  function updateDraftName(value: string) {
+    draftName.set(value);
+    invalidateCompileOutputs();
+  }
+
+  function updateDraftNotes(value: string) {
+    draftNotes.set(value);
+    invalidateCompileOutputs();
+  }
+
+  function toggleDraftSource(sourceId: string) {
+    draftSources.set(toggleString(draftSources(), sourceId));
+    invalidateCompileOutputs();
+  }
+
+  function toggleDraftModule(kind: ModuleKind, id: string) {
+    draftModules.set(toggleModuleRef(draftModules(), kind, id));
+    invalidateCompileOutputs();
+  }
+
+  function toggleDraftOverlayModule(kind: ModuleKind, id: string) {
+    draftOverlayModules.set(toggleModuleRef(draftOverlayModules(), kind, id));
+    invalidateCompileOutputs();
+  }
+
+  function updateDraftPassthroughJson(value: string) {
+    draftPassthroughJson.set(value);
+    invalidateCompileOutputs();
   }
 
   const compiledDiagnostics = computed<CompileDiagnostic[]>(() => {
@@ -316,11 +450,101 @@ export function ProfilesScreen(props: { store: AppStore }) {
     return safeParseJson<DeprecatedSchemaIssue[]>(res.deprecatedIssuesJson, []);
   });
 
+  // Virtualized / line-windowed Compiled JSON & Diff slices (F-9).
+  const allJsonLines = computed<NumberedLine[]>(() => {
+    const res = compileResult();
+    if (!res) return [];
+    return res.canonicalJson.split("\n").map((text, idx) => ({
+      lineNumber: idx + 1,
+      text,
+    }));
+  });
+
+  const filteredJsonLines = computed<NumberedLine[]>(() => {
+    const lines = allJsonLines();
+    const q = jsonSearchQuery().trim().toLowerCase();
+    if (!q) return lines;
+    return lines.filter((line) => line.text.toLowerCase().includes(q));
+  });
+
+  const clampedJsonWindowStart = computed(() => {
+    const total = filteredJsonLines().length;
+    if (total <= previewWindowSize) return 0;
+    const maxStart = Math.max(0, total - previewWindowSize);
+    return Math.max(0, Math.min(jsonWindowStart(), maxStart));
+  });
+
+  const visibleJsonLines = computed<NumberedLine[]>(() => {
+    const lines = filteredJsonLines();
+    const start = clampedJsonWindowStart();
+    return lines.slice(start, start + previewWindowSize);
+  });
+
   const diffLines = computed<DiffLine[]>(() => {
     const res = compileResult();
     if (!res || !res.previousJson) return [];
     return computeLineDiff(res.previousJson, res.canonicalJson);
   });
+
+  const clampedDiffWindowStart = computed(() => {
+    const total = diffLines().length;
+    if (total <= previewWindowSize) return 0;
+    const maxStart = Math.max(0, total - previewWindowSize);
+    return Math.max(0, Math.min(diffWindowStart(), maxStart));
+  });
+
+  const visibleDiffLines = computed<DiffLine[]>(() => {
+    const lines = diffLines();
+    const start = clampedDiffWindowStart();
+    return lines.slice(start, start + previewWindowSize);
+  });
+
+  function buildDraftProfileRecord(cur: ProfileRecord): ProfileRecord {
+    const name = draftName().trim() || cur.id;
+    const notes = draftNotes().trim() || null;
+
+    if (cur.mode === "composed") {
+      return {
+        id: cur.id,
+        name,
+        notes,
+        mode: "composed",
+        sources: [...draftSources()],
+        modules: draftModules().map((m) => ({ kind: m.kind, id: m.id })),
+        inline_patch: cur.inline_patch ?? null,
+      };
+    }
+
+    const parsed = parseJsoncObject(
+      draftPassthroughJson(),
+      "Passthrough config must be a JSON object.",
+    );
+    return {
+      id: cur.id,
+      name,
+      notes,
+      mode: "passthrough",
+      config: parsed,
+      overlay_modules: draftOverlayModules().map((m) => ({ kind: m.kind, id: m.id })),
+    };
+  }
+
+  function saveCurrentProfileDraft(): ProfileRecord | null {
+    const cur = selectedProfile();
+    if (!cur) return null;
+    editorError.set(null);
+    try {
+      const next = buildDraftProfileRecord(cur);
+      store.saveProfile(next);
+      loadCleanProfile(next);
+      invalidateCompileOutputs();
+      return next;
+    } catch (e) {
+      editorError.set(String(e));
+      store.showError(String(e));
+      return null;
+    }
+  }
 
   function handleCreateComposed() {
     const id = newId().trim();
@@ -344,7 +568,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
       newName.set("");
       newNotes.set("");
       createFormMode.set("none");
-      selectProfile(record);
+      selectProfileImmediate(record);
     } catch (e) {
       editorError.set(String(e));
       store.showError(String(e));
@@ -382,51 +606,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
       importName.set("");
       importRawJson.set("");
       createFormMode.set("none");
-      selectProfile(saved);
-    } catch (e) {
-      editorError.set(String(e));
-      store.showError(String(e));
-    }
-  }
-
-  function handleSaveCurrent() {
-    const cur = selectedProfile();
-    if (!cur) return;
-    editorError.set(null);
-    const name = draftName().trim() || cur.id;
-    const notes = draftNotes().trim() || null;
-
-    try {
-      let next: ProfileRecord;
-      if (cur.mode === "composed") {
-        next = {
-          id: cur.id,
-          name,
-          notes,
-          mode: "composed",
-          sources: draftSources(),
-          modules: draftModules(),
-          inline_patch: cur.inline_patch ?? null,
-        };
-      } else {
-        const parsed: unknown = JSON.parse(draftPassthroughJson());
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error("Passthrough config must be a JSON object.");
-        }
-        next = {
-          id: cur.id,
-          name,
-          notes,
-          mode: "passthrough",
-          config: parsed as Record<string, unknown>,
-          overlay_modules: draftOverlayModules(),
-        };
-      }
-      store.saveProfile(next);
-      loadDraftFromProfile(next);
-      compileResult.set(null);
-      checkResult.set(null);
-      attributedOrigin.set(null);
+      selectProfileImmediate(saved);
     } catch (e) {
       editorError.set(String(e));
       store.showError(String(e));
@@ -435,6 +615,8 @@ export function ProfilesScreen(props: { store: AppStore }) {
 
   function resetProfileEditor() {
     selectedId.set("");
+    pendingSwitch.set(null);
+    cleanProfileSig.set("");
     editorError.set(null);
     draftMode.set("composed");
     draftName.set("");
@@ -443,9 +625,8 @@ export function ProfilesScreen(props: { store: AppStore }) {
     draftModules.set([]);
     draftOverlayModules.set([]);
     draftPassthroughJson.set("{}");
-    compileResult.set(null);
-    checkResult.set(null);
-    attributedOrigin.set(null);
+    invalidateCompileOutputs();
+    jsonSearchQuery.set("");
     previewTab.set("json");
   }
 
@@ -459,7 +640,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
         const next =
           remaining.find((p) => p.id === store.settings().active_profile_id) ??
           remaining[0]!;
-        selectProfile(next);
+        selectProfileImmediate(next);
       } else {
         resetProfileEditor();
       }
@@ -481,16 +662,43 @@ export function ProfilesScreen(props: { store: AppStore }) {
     }
   }
 
+  /**
+   * Compiles the current in-memory draft (validating fields & JSON first).
+   * Uses `compileProfileDraft` via runtime feature detection when available on `store`
+   * or `store.client`, falling back cleanly to saving a dirty draft before `compileProfile` (F-2).
+   */
   function handleCompilePreview(): CompileResultJs | null {
     const cur = selectedProfile();
     if (!cur) return null;
     editorError.set(null);
     try {
-      const compiled = store.compileProfile(cur.id);
+      const draftProfile = buildDraftProfileRecord(cur);
+      const storeWithDraft = store as unknown as DraftCompileCapableStore;
+      const clientWithDraft = store.client as unknown as DraftCompileCapableClient;
+
+      let compiled: CompileResultJs;
+      if (!isDirty()) {
+        // When clean on disk, compileProfile also persists baseline compiled/<id>.json for diffing.
+        compiled = store.compileProfile(cur.id);
+      } else if (typeof storeWithDraft.compileProfileDraft === "function") {
+        compiled = storeWithDraft.compileProfileDraft(JSON.stringify(draftProfile));
+      } else if (typeof clientWithDraft.compileProfileDraft === "function") {
+        compiled = clientWithDraft.compileProfileDraft(JSON.stringify(draftProfile));
+      } else {
+        store.saveProfile(draftProfile);
+        loadCleanProfile(draftProfile);
+        compiled = store.compileProfile(cur.id);
+      }
+
       compileResult.set(compiled);
+      compiledDraftSig.set(computeProfileSignature());
       checkResult.set(null);
       attributedOrigin.set(null);
-      store.showNotice(`Compiled "${cur.id}" (${compiled.sha256.slice(0, 12)})`);
+      jsonWindowStart.set(0);
+      diffWindowStart.set(0);
+      store.showNotice(
+        `Compiled "${cur.id}"${isDirty() ? " (draft)" : ""} (${compiled.sha256.slice(0, 12)})`,
+      );
       return compiled;
     } catch (e) {
       editorError.set(String(e));
@@ -500,14 +708,19 @@ export function ProfilesScreen(props: { store: AppStore }) {
   }
 
   async function handleCheckConfig() {
+    if (checking()) return;
     const cur = selectedProfile();
     if (!cur) return;
     const targetId = selectedId();
     checking.set(true);
     editorError.set(null);
     try {
+      const currentSig = computeProfileSignature();
+      const existing = compileResult();
       const compiled =
-        compileResult()?.profileId === cur.id ? compileResult()! : handleCompilePreview();
+        existing && existing.profileId === cur.id && compiledDraftSig() === currentSig
+          ? existing
+          : handleCompilePreview();
       if (!compiled) return;
       const res = await store.checkConfig(compiled.canonicalJson);
       if (selectedId() !== targetId) return;
@@ -528,6 +741,23 @@ export function ProfilesScreen(props: { store: AppStore }) {
       store.showError(String(e));
     } finally {
       checking.set(false);
+    }
+  }
+
+  async function handleApplyAndRun(action: "start" | "reload") {
+    const cur = selectedProfile();
+    if (!cur) return;
+
+    // Always validate and save unsaved draft edits BEFORE starting or reloading (F-2).
+    if (isDirty()) {
+      const saved = saveCurrentProfileDraft();
+      if (!saved) return;
+    }
+
+    if (action === "start") {
+      await store.startActiveProfile(cur.id);
+    } else {
+      await store.reloadActiveProfile(cur.id);
     }
   }
 
@@ -558,17 +788,13 @@ export function ProfilesScreen(props: { store: AppStore }) {
           <ActionButton
             label={createFormMode() === "composed" ? "Close" : "+ New Composed"}
             variant={createFormMode() === "composed" ? "secondary" : "primary"}
-            onPress={() =>
-              createFormMode.set(createFormMode() === "composed" ? "none" : "composed")
-            }
+            onPress={() => requestToggleCreateForm("composed")}
             testId="btn-new-composed-profile"
           />
           <ActionButton
             label={createFormMode() === "passthrough" ? "Close" : "+ Import Passthrough"}
             variant="secondary"
-            onPress={() =>
-              createFormMode.set(createFormMode() === "passthrough" ? "none" : "passthrough")
-            }
+            onPress={() => requestToggleCreateForm("passthrough")}
             testId="btn-import-passthrough-profile"
           />
         </View>
@@ -693,7 +919,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
                   cursor: "pointer",
                   minWidth: terminal ? 150 : undefined,
                 }}
-                onPress={() => selectProfile(p())}
+                onPress={() => requestSelectProfile(p())}
                 testID={`profile-item-${p().id}`}
               >
                 <View
@@ -721,6 +947,9 @@ export function ProfilesScreen(props: { store: AppStore }) {
                   <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
                     {p().id}
                   </Text>
+                  <If when={isSelected() && isDirty()}>
+                    <StatusBadge label="Unsaved" tone="warn" />
+                  </If>
                   <If when={isRunning()}>
                     <StatusBadge label="Running" tone="ok" />
                   </If>
@@ -738,6 +967,48 @@ export function ProfilesScreen(props: { store: AppStore }) {
 
   const editorAndCompileArea = (
     <View style={{ flex: 1, gap: terminal ? 8 : 12 }}>
+      <If when={pendingSwitch()}>
+        {(pending) => (
+          <View
+            testID="profile-unsaved-confirm"
+            class="bg-card border border-primary rounded"
+            style={{ padding: 10, gap: 8 }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <StatusBadge label="Unsaved Changes" tone="warn" />
+              <Text class="text-foreground font-semibold">
+                {`Profile "${selectedId()}" has unsaved edits. Save before switching?`}
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              <ActionButton
+                label="Save & Switch"
+                variant="primary"
+                onPress={() => {
+                  const target = pending();
+                  if (saveCurrentProfileDraft()) {
+                    executePendingSwitch(target);
+                  }
+                }}
+                testId="btn-profile-save-and-switch"
+              />
+              <ActionButton
+                label="Discard Changes"
+                variant="danger"
+                onPress={() => executePendingSwitch(pending())}
+                testId="btn-profile-discard-switch"
+              />
+              <ActionButton
+                label="Cancel"
+                variant="secondary"
+                onPress={() => pendingSwitch.set(null)}
+                testId="btn-profile-cancel-switch"
+              />
+            </View>
+          </View>
+        )}
+      </If>
+
       <If when={editorError()}>
         {(err) => (
           <View
@@ -765,13 +1036,28 @@ export function ProfilesScreen(props: { store: AppStore }) {
                   : "Passthrough native sing-box JSON with optional overlay Modules"
               }
               actions={
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                  <If when={isDirty()}>
+                    <StatusBadge label="Unsaved Changes" tone="warn" testId="badge-profile-dirty" />
+                  </If>
                   <ActionButton
                     label="Save Profile"
                     variant="primary"
-                    onPress={handleSaveCurrent}
+                    onPress={() => {
+                      saveCurrentProfileDraft();
+                    }}
                     testId="btn-save-profile"
                   />
+                  <If when={isDirty()}>
+                    <ActionButton
+                      label="Revert"
+                      variant="ghost"
+                      onPress={() => {
+                        loadCleanProfile(prof());
+                        invalidateCompileOutputs();
+                      }}
+                    />
+                  </If>
                   <ActionButton
                     label={
                       store.settings().active_profile_id === prof().id
@@ -802,7 +1088,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
                     <FieldInput
                       label="Name"
                       value={draftName()}
-                      onChange={(v) => draftName.set(v)}
+                      onChange={updateDraftName}
                       testId="input-profile-name"
                     />
                   </View>
@@ -811,7 +1097,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
                       label="Notes"
                       value={draftNotes()}
                       placeholder="Optional notes"
-                      onChange={(v) => draftNotes.set(v)}
+                      onChange={updateDraftNotes}
                     />
                   </View>
                 </View>
@@ -833,7 +1119,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
                               <ChipButton
                                 label={`${s().source.name} (${id()}, ${count()})`}
                                 active={draftSources().includes(id())}
-                                onPress={() => draftSources.set(toggleString(draftSources(), id()))}
+                                onPress={() => toggleDraftSource(id())}
                                 testId={`chip-profile-source-${id()}`}
                               />
                             );
@@ -860,7 +1146,10 @@ export function ProfilesScreen(props: { store: AppStore }) {
                               class="border border-border rounded"
                               style={{ padding: 8, gap: 6 }}
                             >
-                              <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
+                              <Text
+                                class="text-muted-foreground font-semibold"
+                                style={{ fontSize: 12 }}
+                              >
                                 {KIND_LABELS[kind()]} ({modsOfKind().length})
                               </Text>
                               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
@@ -869,11 +1158,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
                                     <ChipButton
                                       label={`${m().name} (${m().id})`}
                                       active={hasModuleRef(draftModules(), kind(), m().id)}
-                                      onPress={() =>
-                                        draftModules.set(
-                                          toggleModuleRef(draftModules(), kind(), m().id),
-                                        )
-                                      }
+                                      onPress={() => toggleDraftModule(kind(), m().id)}
                                       testId={`chip-profile-mod-${kind()}-${m().id}`}
                                     />
                                   )}
@@ -908,7 +1193,10 @@ export function ProfilesScreen(props: { store: AppStore }) {
                                 class="border border-border rounded"
                                 style={{ padding: 8, gap: 6 }}
                               >
-                                <Text class="text-muted-foreground font-semibold" style={{ fontSize: 12 }}>
+                                <Text
+                                  class="text-muted-foreground font-semibold"
+                                  style={{ fontSize: 12 }}
+                                >
                                   {KIND_LABELS[kind()]}
                                 </Text>
                                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
@@ -916,12 +1204,12 @@ export function ProfilesScreen(props: { store: AppStore }) {
                                     {(m) => (
                                       <ChipButton
                                         label={`${m().name} (${m().id})`}
-                                        active={hasModuleRef(draftOverlayModules(), kind(), m().id)}
-                                        onPress={() =>
-                                          draftOverlayModules.set(
-                                            toggleModuleRef(draftOverlayModules(), kind(), m().id),
-                                          )
-                                        }
+                                        active={hasModuleRef(
+                                          draftOverlayModules(),
+                                          kind(),
+                                          m().id,
+                                        )}
+                                        onPress={() => toggleDraftOverlayModule(kind(), m().id)}
                                       />
                                     )}
                                   </Each>
@@ -936,7 +1224,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
                     <FieldInput
                       label="Base sing-box JSON"
                       value={draftPassthroughJson()}
-                      onChange={(v) => draftPassthroughJson.set(v)}
+                      onChange={updateDraftPassthroughJson}
                       multiline
                       testId="input-passthrough-json"
                     />
@@ -972,7 +1260,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
                     variant="secondary"
                     disabled={store.busy()}
                     onPress={() => {
-                      void store.startActiveProfile(prof().id);
+                      void handleApplyAndRun("start");
                     }}
                     testId="btn-apply-start"
                   />
@@ -981,7 +1269,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
                     variant="secondary"
                     disabled={store.busy()}
                     onPress={() => {
-                      void store.reloadActiveProfile(prof().id);
+                      void handleApplyAndRun("reload");
                     }}
                     testId="btn-apply-reload"
                   />
@@ -992,8 +1280,9 @@ export function ProfilesScreen(props: { store: AppStore }) {
                 when={compileResult()}
                 else={
                   <Text class="text-muted-foreground">
-                    Press "Compile Preview" to generate the deterministic Compiled Config, inspect
-                    Source Map diagnostics, or diff against the previous build.
+                    {isDirty()
+                      ? 'Draft modified — press "Compile Preview" or "Run sing-box check" to evaluate your current unsaved draft, or "Apply & Start / Reload" to save and run.'
+                      : 'Press "Compile Preview" to generate the deterministic Compiled Config, inspect Source Map diagnostics, or diff against the previous build.'}
                   </Text>
                 }
               >
@@ -1007,6 +1296,9 @@ export function ProfilesScreen(props: { store: AppStore }) {
                         gap: 8,
                       }}
                     >
+                      <If when={isDirty()}>
+                        <StatusBadge label="Draft Preview (Unsaved)" tone="warn" />
+                      </If>
                       <StatusBadge
                         label={res().hasTun ? "TUN Included" : "No TUN"}
                         tone={res().hasTun ? "warn" : "muted"}
@@ -1031,7 +1323,11 @@ export function ProfilesScreen(props: { store: AppStore }) {
 
                     <View style={{ gap: 4 }}>
                       <KeyValueRow label="SHA-256" value={res().sha256} mono />
-                      <KeyValueRow label="Compiled Path" value={res().compiledPath} mono />
+                      <KeyValueRow
+                        label="Compiled Path"
+                        value={res().compiledPath || "(in-memory draft preview)"}
+                        mono
+                      />
                       <If when={compiledProxyIntent()}>
                         {(intent) => (
                           <KeyValueRow
@@ -1193,7 +1489,7 @@ export function ProfilesScreen(props: { store: AppStore }) {
                         gap: 8,
                       }}
                     >
-                      <View style={{ flexDirection: "row", gap: 6 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                         <ChipButton
                           label="Compiled JSON"
                           active={previewTab() === "json"}
@@ -1205,6 +1501,10 @@ export function ProfilesScreen(props: { store: AppStore }) {
                           active={previewTab() === "diff"}
                           onPress={() => previewTab.set("diff")}
                           testId="tab-compiled-diff"
+                        />
+                        <StatusBadge
+                          label={`${allJsonLines().length} lines`}
+                          tone="muted"
                         />
                       </View>
                       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
@@ -1228,17 +1528,113 @@ export function ProfilesScreen(props: { store: AppStore }) {
                     </View>
 
                     <If when={previewTab() === "json"}>
-                      <Scroll
-                        class="bg-muted/30 border border-border rounded"
-                        style={{ maxHeight: terminal ? 220 : 360, padding: terminal ? 4 : 8 }}
-                      >
-                        <Text
-                          class="text-foreground"
-                          style={{ fontFamily: "monospace", fontSize: 12 }}
+                      <View style={{ gap: 6 }}>
+                        <If when={allJsonLines().length > 40 || jsonSearchQuery().length > 0}>
+                          <FieldInput
+                            label="Filter Compiled Lines"
+                            value={jsonSearchQuery()}
+                            placeholder="Find tag, domain, rule_set, server..."
+                            onChange={(v) => {
+                              jsonSearchQuery.set(v);
+                              jsonWindowStart.set(0);
+                            }}
+                            testId="input-compiled-json-search"
+                          />
+                        </If>
+
+                        <If when={filteredJsonLines().length > previewWindowSize}>
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              flexWrap: "wrap",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: 6,
+                            }}
+                          >
+                            <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                              {`Showing lines ${clampedJsonWindowStart() + 1}–${Math.min(
+                                clampedJsonWindowStart() + previewWindowSize,
+                                filteredJsonLines().length,
+                              )} of ${filteredJsonLines().length}`}
+                            </Text>
+                            <View style={{ flexDirection: "row", gap: 4 }}>
+                              <ActionButton
+                                label="Top"
+                                variant="ghost"
+                                disabled={clampedJsonWindowStart() === 0}
+                                onPress={() => jsonWindowStart.set(0)}
+                              />
+                              <ActionButton
+                                label="Prev"
+                                variant="secondary"
+                                disabled={clampedJsonWindowStart() === 0}
+                                onPress={() =>
+                                  jsonWindowStart.set(
+                                    Math.max(0, clampedJsonWindowStart() - previewWindowSize),
+                                  )
+                                }
+                              />
+                              <ActionButton
+                                label="Next"
+                                variant="secondary"
+                                disabled={
+                                  clampedJsonWindowStart() + previewWindowSize >=
+                                  filteredJsonLines().length
+                                }
+                                onPress={() =>
+                                  jsonWindowStart.set(
+                                    Math.min(
+                                      Math.max(0, filteredJsonLines().length - previewWindowSize),
+                                      clampedJsonWindowStart() + previewWindowSize,
+                                    ),
+                                  )
+                                }
+                              />
+                              <ActionButton
+                                label="Bottom"
+                                variant="ghost"
+                                disabled={
+                                  clampedJsonWindowStart() + previewWindowSize >=
+                                  filteredJsonLines().length
+                                }
+                                onPress={() =>
+                                  jsonWindowStart.set(
+                                    Math.max(0, filteredJsonLines().length - previewWindowSize),
+                                  )
+                                }
+                              />
+                            </View>
+                          </View>
+                        </If>
+
+                        <Scroll
+                          class="bg-muted/30 border border-border rounded"
+                          style={{ maxHeight: terminal ? 220 : 360, padding: terminal ? 4 : 8 }}
                         >
-                          {res().canonicalJson}
-                        </Text>
-                      </Scroll>
+                          <If
+                            when={visibleJsonLines().length > 0}
+                            else={
+                              <Text class="text-muted-foreground">
+                                No lines match the current filter.
+                              </Text>
+                            }
+                          >
+                            <View style={{ gap: 1 }}>
+                              <Each of={visibleJsonLines()} key={(line) => line.lineNumber}>
+                                {(line) => (
+                                  <Text
+                                    class="text-foreground"
+                                    style={{ fontFamily: "monospace", fontSize: 12 }}
+                                  >
+                                    {`${String(line().lineNumber).padStart(4, " ")} │ ${line().text}`}
+                                  </Text>
+                                )}
+                              </Each>
+                            </View>
+                          </If>
+                        </Scroll>
+                      </View>
                     </If>
 
                     <If when={previewTab() === "diff"}>
@@ -1258,43 +1654,114 @@ export function ProfilesScreen(props: { store: AppStore }) {
                             </Text>
                           }
                         >
-                          <Scroll
-                            class="bg-muted/30 border border-border rounded"
-                            style={{ maxHeight: terminal ? 220 : 360, padding: terminal ? 4 : 8 }}
-                          >
-                            <View style={{ gap: 2 }}>
-                              <Each of={diffLines()} key="index">
-                                {(line) => {
-                                  const prefix = () => {
-                                    const k = line().kind;
-                                    if (k === "add") return "+ ";
-                                    if (k === "del") return "- ";
-                                    if (k === "skip") return "@@ ";
-                                    return "  ";
-                                  };
-                                  const color = () => {
-                                    const k = line().kind;
-                                    if (k === "add") return "#22c55e";
-                                    if (k === "del") return "#ef4444";
-                                    if (k === "skip") return "#94a3b8";
-                                    return undefined;
-                                  };
-                                  return (
-                                    <Text
-                                      class={color() ? undefined : "text-foreground"}
-                                      style={{
-                                        fontFamily: "monospace",
-                                        fontSize: 12,
-                                        color: color(),
-                                      }}
-                                    >
-                                      {`${prefix()}${line().text}`}
-                                    </Text>
-                                  );
+                          <View style={{ gap: 6 }}>
+                            <If when={diffLines().length > previewWindowSize}>
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  flexWrap: "wrap",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                  gap: 6,
                                 }}
-                              </Each>
-                            </View>
-                          </Scroll>
+                              >
+                                <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                                  {`Showing diff rows ${clampedDiffWindowStart() + 1}–${Math.min(
+                                    clampedDiffWindowStart() + previewWindowSize,
+                                    diffLines().length,
+                                  )} of ${diffLines().length}`}
+                                </Text>
+                                <View style={{ flexDirection: "row", gap: 4 }}>
+                                  <ActionButton
+                                    label="Top"
+                                    variant="ghost"
+                                    disabled={clampedDiffWindowStart() === 0}
+                                    onPress={() => diffWindowStart.set(0)}
+                                  />
+                                  <ActionButton
+                                    label="Prev"
+                                    variant="secondary"
+                                    disabled={clampedDiffWindowStart() === 0}
+                                    onPress={() =>
+                                      diffWindowStart.set(
+                                        Math.max(0, clampedDiffWindowStart() - previewWindowSize),
+                                      )
+                                    }
+                                  />
+                                  <ActionButton
+                                    label="Next"
+                                    variant="secondary"
+                                    disabled={
+                                      clampedDiffWindowStart() + previewWindowSize >=
+                                      diffLines().length
+                                    }
+                                    onPress={() =>
+                                      diffWindowStart.set(
+                                        Math.min(
+                                          Math.max(0, diffLines().length - previewWindowSize),
+                                          clampedDiffWindowStart() + previewWindowSize,
+                                        ),
+                                      )
+                                    }
+                                  />
+                                  <ActionButton
+                                    label="Bottom"
+                                    variant="ghost"
+                                    disabled={
+                                      clampedDiffWindowStart() + previewWindowSize >=
+                                      diffLines().length
+                                    }
+                                    onPress={() =>
+                                      diffWindowStart.set(
+                                        Math.max(0, diffLines().length - previewWindowSize),
+                                      )
+                                    }
+                                  />
+                                </View>
+                              </View>
+                            </If>
+
+                            <Scroll
+                              class="bg-muted/30 border border-border rounded"
+                              style={{
+                                maxHeight: terminal ? 220 : 360,
+                                padding: terminal ? 4 : 8,
+                              }}
+                            >
+                              <View style={{ gap: 2 }}>
+                                <Each of={visibleDiffLines()} key="index">
+                                  {(line) => {
+                                    const prefix = () => {
+                                      const k = line().kind;
+                                      if (k === "add") return "+ ";
+                                      if (k === "del") return "- ";
+                                      if (k === "skip") return "@@ ";
+                                      return "  ";
+                                    };
+                                    const color = () => {
+                                      const k = line().kind;
+                                      if (k === "add") return "#22c55e";
+                                      if (k === "del") return "#ef4444";
+                                      if (k === "skip") return "#94a3b8";
+                                      return undefined;
+                                    };
+                                    return (
+                                      <Text
+                                        class={color() ? undefined : "text-foreground"}
+                                        style={{
+                                          fontFamily: "monospace",
+                                          fontSize: 12,
+                                          color: color(),
+                                        }}
+                                      >
+                                        {`${prefix()}${line().text}`}
+                                      </Text>
+                                    );
+                                  }}
+                                </Each>
+                              </View>
+                            </Scroll>
+                          </View>
                         </If>
                       </If>
                     </If>

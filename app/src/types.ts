@@ -382,8 +382,13 @@ export interface VpnEndpointInfo {
   state: string;
   stateText: string;
   error: string;
+  lastError?: string;
   challengeId?: string;
+  challengeKind?: "form" | "browser" | "openUrl";
+  challengeBanner?: string;
   challengeMessage?: string;
+  challengeError?: string;
+  challengeUrl?: string;
   challengeFields?: Array<{
     submissionKey: string;
     label: string;

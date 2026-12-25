@@ -10,6 +10,13 @@ use std::process::Command;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacOsPlatformOps;
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_PROXY_GETTERS: [&str; 3] = [
+    "-getwebproxy",
+    "-getsecurewebproxy",
+    "-getsocksfirewallproxy",
+];
+
 fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -64,6 +71,110 @@ pub fn launchd_plist_template(
 </plist>
 "#
     ))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_networksetup_proxy_output(out: &str) -> (bool, String, u32) {
+    let mut enabled = false;
+    let mut host = String::new();
+    let mut port = 0u32;
+    for line in out.lines() {
+        if let Some(v) = line.strip_prefix("Enabled:") {
+            enabled = v.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(v) = line.strip_prefix("Server:") {
+            host = v.trim().to_owned();
+        } else if let Some(v) = line.strip_prefix("Port:") {
+            port = v.trim().parse().unwrap_or(0);
+        }
+    }
+    (enabled, host, port)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_get_proxy_with<F>(services: &[String], mut runner: F) -> SystemProxyState
+where
+    F: FnMut(&[&str]) -> Result<String, String>,
+{
+    for svc in services {
+        for getter in MACOS_PROXY_GETTERS {
+            if let Ok(out) = runner(&[getter, svc.as_str()]) {
+                let (enabled, host, port) = parse_networksetup_proxy_output(&out);
+                if enabled {
+                    let bypass_domains = runner(&["-getproxybypassdomains", svc.as_str()])
+                        .map(|b| {
+                            b.lines()
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty() && !l.starts_with("There aren't any"))
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return SystemProxyState {
+                        supported: true,
+                        enabled: true,
+                        host,
+                        port,
+                        bypass_domains,
+                        backend: "macos-networksetup".to_owned(),
+                    };
+                }
+            }
+        }
+    }
+
+    SystemProxyState {
+        supported: true,
+        enabled: false,
+        host: String::new(),
+        port: 0,
+        bypass_domains: Vec::new(),
+        backend: "macos-networksetup".to_owned(),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_set_proxy_with<F>(
+    services: &[String],
+    req: &SetSystemProxyRequest,
+    mut runner: F,
+) -> Result<SystemProxyState, String>
+where
+    F: FnMut(&[&str]) -> Result<String, String>,
+{
+    let validated = if req.enabled {
+        let host = if req.host.is_empty() {
+            "127.0.0.1"
+        } else {
+            req.host.as_str()
+        };
+        let port = super::validate_proxy_params(host, req.port, &req.bypass_domains)?;
+        Some((
+            host,
+            port.to_string(),
+            super::default_bypass_domains(&req.bypass_domains),
+        ))
+    } else {
+        None
+    };
+
+    for svc in services {
+        if let Some((host, ref port_str, ref bypass)) = validated {
+            let mut bypass_args = vec!["-setproxybypassdomains", svc.as_str()];
+            for d in bypass {
+                bypass_args.push(d.as_str());
+            }
+            let _ = runner(&bypass_args);
+            runner(&["-setwebproxy", svc, host, port_str])?;
+            runner(&["-setsecurewebproxy", svc, host, port_str])?;
+            runner(&["-setsocksfirewallproxy", svc, host, port_str])?;
+        } else {
+            let _ = runner(&["-setwebproxystate", svc, "off"]);
+            let _ = runner(&["-setsecurewebproxystate", svc, "off"]);
+            let _ = runner(&["-setsocksfirewallproxystate", svc, "off"]);
+        }
+    }
+
+    Ok(macos_get_proxy_with(services, runner))
 }
 
 #[cfg(target_os = "macos")]
@@ -122,53 +233,7 @@ impl PlatformOps for MacOsPlatformOps {
                     backend: "macos-networksetup".to_owned(),
                 };
             };
-
-            for svc in services {
-                if let Ok(out) = run_networksetup(&["-getwebproxy", &svc]) {
-                    let mut enabled = false;
-                    let mut host = String::new();
-                    let mut port = 0u32;
-                    for line in out.lines() {
-                        if let Some(v) = line.strip_prefix("Enabled:") {
-                            enabled = v.trim().eq_ignore_ascii_case("yes");
-                        } else if let Some(v) = line.strip_prefix("Server:") {
-                            host = v.trim().to_owned();
-                        } else if let Some(v) = line.strip_prefix("Port:") {
-                            port = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                    if enabled {
-                        let bypass_domains = run_networksetup(&["-getproxybypassdomains", &svc])
-                            .map(|b| {
-                                b.lines()
-                                    .map(str::trim)
-                                    .filter(|l| {
-                                        !l.is_empty() && !l.starts_with("There aren't any")
-                                    })
-                                    .map(ToOwned::to_owned)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        return SystemProxyState {
-                            supported: true,
-                            enabled: true,
-                            host,
-                            port,
-                            bypass_domains,
-                            backend: "macos-networksetup".to_owned(),
-                        };
-                    }
-                }
-            }
-
-            SystemProxyState {
-                supported: true,
-                enabled: false,
-                host: String::new(),
-                port: 0,
-                bypass_domains: Vec::new(),
-                backend: "macos-networksetup".to_owned(),
-            }
+            macos_get_proxy_with(&services, run_networksetup)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -186,37 +251,8 @@ impl PlatformOps for MacOsPlatformOps {
     fn set_system_proxy(&self, req: &SetSystemProxyRequest) -> Result<SystemProxyState, String> {
         #[cfg(target_os = "macos")]
         {
-            let validated = if req.enabled {
-                let host = if req.host.is_empty() {
-                    "127.0.0.1"
-                } else {
-                    req.host.as_str()
-                };
-                let port = super::validate_proxy_params(host, req.port, &req.bypass_domains)?;
-                Some((host, port.to_string(), super::default_bypass_domains(&req.bypass_domains)))
-            } else {
-                None
-            };
-
             let services = active_network_services()?;
-
-            for svc in &services {
-                if let Some((host, ref port_str, ref bypass)) = validated {
-                    run_networksetup(&["-setwebproxy", svc, host, port_str])?;
-                    run_networksetup(&["-setsecurewebproxy", svc, host, port_str])?;
-                    run_networksetup(&["-setsocksfirewallproxy", svc, host, port_str])?;
-                    let mut bypass_args = vec!["-setproxybypassdomains", svc.as_str()];
-                    for d in bypass {
-                        bypass_args.push(d.as_str());
-                    }
-                    let _ = run_networksetup(&bypass_args);
-                } else {
-                    let _ = run_networksetup(&["-setwebproxystate", svc, "off"]);
-                    let _ = run_networksetup(&["-setsecurewebproxystate", svc, "off"]);
-                    let _ = run_networksetup(&["-setsocksfirewallproxystate", svc, "off"]);
-                }
-            }
-            Ok(self.get_system_proxy())
+            macos_set_proxy_with(&services, req, run_networksetup)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -260,5 +296,78 @@ impl PlatformOps for MacOsPlatformOps {
                 detail: "not on macOS".to_owned(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_proxy_detects_residual_https_or_socks_and_clears_all_three() {
+        let services = vec!["Wi-Fi".to_owned()];
+
+        // HTTP proxy disabled, but SOCKS proxy still enabled -> must detect enabled: true!
+        let detected = macos_get_proxy_with(&services, |args| match args {
+            ["-getwebproxy", "Wi-Fi"] => Ok("Enabled: No\nServer:\nPort: 0\n".to_owned()),
+            ["-getsecurewebproxy", "Wi-Fi"] => Ok("Enabled: No\nServer:\nPort: 0\n".to_owned()),
+            ["-getsocksfirewallproxy", "Wi-Fi"] => {
+                Ok("Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\n".to_owned())
+            }
+            ["-getproxybypassdomains", "Wi-Fi"] => Ok("localhost\n127.0.0.0/8\n".to_owned()),
+            other => panic!("unexpected networksetup args: {other:?}"),
+        });
+        assert!(detected.enabled);
+        assert_eq!(detected.host, "127.0.0.1");
+        assert_eq!(detected.port, 7890);
+        assert_eq!(detected.bypass_domains, vec!["localhost", "127.0.0.0/8"]);
+
+        // HTTPS-only residual proxy also detected.
+        let https_detected = macos_get_proxy_with(&services, |args| match args {
+            ["-getwebproxy", "Wi-Fi"] => Ok("Enabled: No\nServer:\nPort: 0\n".to_owned()),
+            ["-getsecurewebproxy", "Wi-Fi"] => {
+                Ok("Enabled: Yes\nServer: 127.0.0.1\nPort: 7891\n".to_owned())
+            }
+            ["-getproxybypassdomains", "Wi-Fi"] => {
+                Ok("There aren't any bypass domains set on Wi-Fi.\n".to_owned())
+            }
+            other => panic!("unexpected networksetup args: {other:?}"),
+        });
+        assert!(https_detected.enabled);
+        assert_eq!(https_detected.port, 7891);
+        assert!(https_detected.bypass_domains.is_empty());
+
+        // Disabling clears web, secureweb, AND socks before re-querying all three.
+        let mut recorded: Vec<Vec<String>> = Vec::new();
+        let cleared = macos_set_proxy_with(
+            &services,
+            &SetSystemProxyRequest {
+                enabled: false,
+                host: String::new(),
+                port: 0,
+                bypass_domains: Vec::new(),
+            },
+            |args| {
+                recorded.push(args.iter().map(|s| (*s).to_owned()).collect());
+                Ok("Enabled: No\nServer:\nPort: 0\n".to_owned())
+            },
+        )
+        .expect("clear macos proxy");
+        assert!(!cleared.enabled);
+        assert!(recorded.contains(&vec![
+            "-setwebproxystate".to_owned(),
+            "Wi-Fi".to_owned(),
+            "off".to_owned()
+        ]));
+        assert!(recorded.contains(&vec![
+            "-setsecurewebproxystate".to_owned(),
+            "Wi-Fi".to_owned(),
+            "off".to_owned()
+        ]));
+        assert!(recorded.contains(&vec![
+            "-setsocksfirewallproxystate".to_owned(),
+            "Wi-Fi".to_owned(),
+            "off".to_owned()
+        ]));
     }
 }
