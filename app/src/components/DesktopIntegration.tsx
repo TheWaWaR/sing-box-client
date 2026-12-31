@@ -8,6 +8,7 @@ import {
   type MenuItem,
   type WindowRef,
 } from "nsh/desktop";
+import trayIcon from "../../assets/tray.svg";
 import type { AppStore } from "../state";
 import { splitNamespacedTag, type InstanceStatusKind } from "../types";
 
@@ -442,6 +443,7 @@ export function installDesktopIntegration(store: AppStore): () => void {
 
     try {
       Tray.set({
+        icon: trayIcon,
         tooltip: `sbx — ${statusLabel} (${activeProfileName})`,
         menu,
         onClick: showMainWindow,

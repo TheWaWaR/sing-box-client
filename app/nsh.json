@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "build": 1,
   "nsh": ">=0.11.0",
+  "icon": "assets/icon.svg",
   "singleInstance": true,
   "schemes": ["sing-box"],
   "dependencies": {
