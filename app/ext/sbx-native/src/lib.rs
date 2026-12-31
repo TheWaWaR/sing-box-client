@@ -406,6 +406,24 @@ impl SbxClient {
         .map_err(|e| format!("getServiceInstallStatus task failed: {e}"))?
     }
 
+    /// Installs and starts the elevated system `sbxd` daemon (prompting for OS privilege elevation)
+    /// and returns the resulting `ServiceInstallStatus` JSON.
+    pub async fn install_elevated_service(this: Instance<SbxClient>) -> Result<String, String> {
+        let state = this.with(|c| Arc::clone(&c.state));
+        background(async move { state.install_elevated_service().await })
+            .await
+            .map_err(|e| format!("installElevatedService task failed: {e}"))?
+    }
+
+    /// Stops and removes the elevated system `sbxd` daemon (prompting for OS privilege elevation)
+    /// and returns the resulting `ServiceInstallStatus` JSON.
+    pub async fn uninstall_elevated_service(this: Instance<SbxClient>) -> Result<String, String> {
+        let state = this.with(|c| Arc::clone(&c.state));
+        background(async move { state.uninstall_elevated_service().await })
+            .await
+            .map_err(|e| format!("uninstallElevatedService task failed: {e}"))?
+    }
+
     /// Lists allowlisted and managed `sing-box` binaries discovered by `sbxd` as a JSON array.
     pub async fn list_binaries(this: Instance<SbxClient>) -> Result<String, String> {
         let state = this.with(|c| Arc::clone(&c.state));

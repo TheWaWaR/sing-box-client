@@ -22,6 +22,7 @@ use crate::dto::{
 const RETRY_DELAY: Duration = Duration::from_millis(750);
 const UNAVAILABLE_FALLBACK_DELAY: Duration = Duration::from_secs(5);
 const REMOTE_UNSUPPORTED_RETRY_DELAY: Duration = Duration::from_secs(30);
+const SOURCE_REFRESH_TICK_INTERVAL: Duration = Duration::from_secs(30);
 const STREAM_INTERVAL_MS: i64 = 1000;
 
 /// Outcome of a single stream attempt used to decide cache invalidation and backoff.
@@ -75,6 +76,7 @@ pub(crate) enum SubscriptionEvent {
     ClashMode,
     Tailscale,
     Vpn,
+    SourceRefresh,
 }
 
 impl SubscriptionEvent {
@@ -88,6 +90,7 @@ impl SubscriptionEvent {
             "clash_mode" | "clashMode" => Some(Self::ClashMode),
             "tailscale" => Some(Self::Tailscale),
             "vpn" => Some(Self::Vpn),
+            "source_refresh" | "sourceRefresh" => Some(Self::SourceRefresh),
             _ => None,
         }
     }
@@ -216,6 +219,7 @@ async fn run_stream_loop(
             SubscriptionEvent::ClashMode => stream_clash_mode(&state, &tx, &stopped).await,
             SubscriptionEvent::Tailscale => stream_tailscale(&state, &tx, &stopped).await,
             SubscriptionEvent::Vpn => stream_vpn(&state, &tx, &stopped).await,
+            SubscriptionEvent::SourceRefresh => stream_source_refresh(&state, &tx, &stopped).await,
         };
 
         if stopped.load(Ordering::SeqCst) || state.is_disposed() || tx.is_closed() {
@@ -711,6 +715,23 @@ async fn stream_vpn(
             Some(Err(status)) => return classify_tonic_status(&status),
             None => return StreamOutcome::Eof,
         }
+    }
+    StreamOutcome::Eof
+}
+
+async fn stream_source_refresh(
+    state: &SharedState,
+    tx: &mpsc::Sender<String>,
+    stopped: &Arc<AtomicBool>,
+) -> StreamOutcome {
+    while !stopped.load(Ordering::SeqCst) && !state.is_disposed() && !tx.is_closed() {
+        let events = state.check_and_refresh_due_sources().await;
+        for ev in events {
+            if !send_json(tx, ev).await {
+                return StreamOutcome::Eof;
+            }
+        }
+        tokio::time::sleep(SOURCE_REFRESH_TICK_INTERVAL).await;
     }
     StreamOutcome::Eof
 }

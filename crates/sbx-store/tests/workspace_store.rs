@@ -141,6 +141,8 @@ fn sources_crud_sorted_and_jsonc() {
             url: "https://example.com/zeta.json".to_owned(),
             http_client: None,
             update_interval_secs: Some(3600),
+            use_proxy: false,
+            user_agent: None,
         },
         enabled: true,
         notes: None,
@@ -151,6 +153,8 @@ fn sources_crud_sorted_and_jsonc() {
         kind: SourceKind::RemoteUriList {
             url: "https://example.com/alpha.txt".to_owned(),
             update_interval_secs: None,
+            use_proxy: false,
+            user_agent: None,
         },
         enabled: false,
         notes: Some("backup".to_owned()),
@@ -434,6 +438,7 @@ fn profiles_snapshots_compiled_and_state_dirs() {
         endpoints: vec![],
         etag: Some("\"etag-1\"".to_owned()),
         content_hash: "abc123".to_owned(),
+        subscription_info: None,
     };
     store.save_snapshot(&snap).unwrap();
     assert_eq!(store.get_snapshot(&id("s1")).unwrap(), Some(snap));
@@ -894,6 +899,7 @@ fn load_compile_inputs_composed_and_passthrough() {
         endpoints: vec![],
         etag: None,
         content_hash: "h1".to_owned(),
+        subscription_info: None,
     };
     store.save_snapshot(&snap).unwrap();
 
@@ -1098,6 +1104,7 @@ fn delete_source_removes_orphaned_snapshot() {
         endpoints: vec![],
         etag: None,
         content_hash: "hash-1".to_owned(),
+        subscription_info: None,
     };
     store.save_source(&src).unwrap();
     store.save_snapshot(&snap).unwrap();
@@ -1145,6 +1152,7 @@ fn load_compile_inputs_skips_disabled_sources() {
         endpoints: vec![],
         etag: None,
         content_hash: "h-enabled".to_owned(),
+        subscription_info: None,
     };
     let disabled_snap = SourceSnapshot {
         source_id: id("disabled-src"),
@@ -1158,6 +1166,7 @@ fn load_compile_inputs_skips_disabled_sources() {
         endpoints: vec![],
         etag: None,
         content_hash: "h-disabled".to_owned(),
+        subscription_info: None,
     };
     store.save_snapshot(&enabled_snap).unwrap();
     store.save_snapshot(&disabled_snap).unwrap();
@@ -1270,6 +1279,7 @@ fn c9_referential_integrity_profile_cleanup_and_jsonc_trailing_commas() {
             endpoints: vec![],
             etag: None,
             content_hash: "h".to_owned(),
+        subscription_info: None,
         })
         .unwrap();
 
@@ -1499,6 +1509,7 @@ fn rejects_symlinked_subdirectory_for_write_read_list_and_delete() {
         endpoints: vec![],
         etag: None,
         content_hash: "h".to_owned(),
+        subscription_info: None,
     };
     assert!(matches!(
         store.save_snapshot(&snap),
@@ -1537,6 +1548,7 @@ fn persisted_files_have_0600_and_created_dirs_have_0700_permissions() {
         endpoints: vec![],
         etag: None,
         content_hash: "h".to_owned(),
+        subscription_info: None,
     };
     store.save_snapshot(&snap).unwrap();
 

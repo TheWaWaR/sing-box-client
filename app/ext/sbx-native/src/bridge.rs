@@ -13,13 +13,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use sbx_core::{
-    AppSettings, CompileInput, CompileOptions, EntityId, Module, ModuleKind, PatchModule, Profile,
-    ProfileMode, Source, SourceKind, SourceMap, TargetConfig, attribute_error, compile_profile,
+    AppSettings, CompileInput, CompileOptions, EntityId, Module, ModuleKind, ModulePayload,
+    PatchModule, Profile, ProfileMode, Source, SourceKind, SourceMap, SubscriptionUserInfo,
+    TargetConfig, attribute_error, compile_profile,
 };
 use sbx_daemon::{DaemonConfig, DaemonLaunchOptions, spawn_daemon};
 use sbx_import::{
-    Importer, ImporterRegistry, MAX_RAW_BYTES, SingBoxJsonImporter, UriListImporter,
-    build_snapshot, import_auto, import_passthrough_profile,
+    ClashYamlImporter, Importer, ImporterRegistry, MAX_RAW_BYTES, SingBoxJsonImporter,
+    UriListImporter, build_snapshot, build_snapshot_with_metadata, import_auto,
+    import_passthrough_profile, parse_subscription_userinfo,
 };
 use sbx_proto::sbxd::StartInstanceRequest;
 use sbx_proto::singbox::{
@@ -27,8 +29,8 @@ use sbx_proto::singbox::{
     VpnBrowserResult, vpn_auth_response_submission,
 };
 use sbx_rpc::{
-    DaemonClient, InstanceClient, TargetClient, connect_target, default_socket_path,
-    normalize_remote_target_url,
+    DaemonClient, InstanceClient, TargetClient, connect_target, default_privileged_socket_path,
+    default_socket_path, normalize_remote_target_url,
 };
 use sbx_schema::{check_tier3_deprecated, probe_sing_box_binary};
 use sbx_store::{StorePaths, WorkspaceStore, strip_jsonc_comments};
@@ -37,7 +39,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock, oneshot};
 
 use crate::dto::{
     ActionResultJs, CheckResultJs, CompileResultJs, ImportResultJs, TargetStatusJs,
-    WorkspacePathsJs, instance_state_to_value,
+    WorkspacePathsJs, instance_state_to_value, service_install_status_to_value,
 };
 
 const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -606,6 +608,7 @@ impl ClientState {
                     "endpointsCount": snap.endpoints.len(),
                     "etag": snap.etag,
                     "contentHash": snap.content_hash,
+                    "subscriptionInfo": snap.subscription_info,
                 }),
                 Ok(None) | Err(_) => Value::Null,
             };
@@ -664,6 +667,8 @@ impl ClientState {
             warnings,
             content_hash,
             fetched_at_unix_ms: now,
+            not_modified: false,
+            subscription_info_json: None,
         })
     }
 
@@ -793,10 +798,7 @@ impl ClientState {
             profile: &profile,
             modules: &modules,
             snapshots: &snapshots,
-            options: CompileOptions {
-                disabled_sources,
-                ..CompileOptions::default()
-            },
+            options: self.compile_options_for_workspace(disabled_sources),
         })
         .map_err(|e| e.to_string())?;
 
@@ -888,14 +890,249 @@ impl ClientState {
             profile: &profile,
             modules: &modules,
             snapshots: &snapshots,
-            options: CompileOptions {
-                disabled_sources,
-                ..CompileOptions::default()
-            },
+            options: self.compile_options_for_workspace(disabled_sources),
         })
         .map_err(|e| e.to_string())?;
 
         compiled_to_js(compiled, previous_json, String::new())
+    }
+
+    fn compile_options_for_workspace(
+        &self,
+        disabled_sources: BTreeSet<EntityId>,
+    ) -> CompileOptions {
+        let tun_override = self.store.load_settings().ok().and_then(|s| s.tun_override);
+        let default_tun_inbound = if tun_override == Some(true) {
+            self.load_workspace_tun_inbound_template()
+        } else {
+            None
+        };
+        CompileOptions {
+            disabled_sources,
+            tun_override,
+            default_tun_inbound,
+            ..CompileOptions::default()
+        }
+    }
+
+    fn load_workspace_tun_inbound_template(&self) -> Option<Value> {
+        // Prefer the seeded `ingress/tun-default` module if present so user TUN customizations
+        // apply automatically when toggling TUN on from Dashboard / Tray.
+        if let Ok(default_id) = EntityId::new("tun-default")
+            && let Ok(module) = self.store.get_module(ModuleKind::Ingress, &default_id)
+            && let ModulePayload::Ingress(ingress) = module.payload
+            && let Some(tun_ib) = ingress
+                .inbounds
+                .into_iter()
+                .find(|ib| ib.get("type").and_then(Value::as_str) == Some("tun"))
+        {
+            return Some(tun_ib);
+        }
+        // Fallback: first TUN inbound defined in any Ingress module.
+        if let Ok(modules) = self.store.list_modules(Some(ModuleKind::Ingress)) {
+            for module in modules {
+                if let ModulePayload::Ingress(ingress) = module.payload
+                    && let Some(tun_ib) = ingress
+                        .inbounds
+                        .into_iter()
+                        .find(|ib| ib.get("type").and_then(Value::as_str) == Some("tun"))
+                {
+                    return Some(tun_ib);
+                }
+            }
+        }
+        None
+    }
+
+    async fn resolve_active_local_proxy_url(&self) -> Option<String> {
+        let Ok(mut daemon) = self.daemon_client().await else {
+            return None;
+        };
+        if let Ok(state) = daemon.get_instance_state().await {
+            let running = matches!(
+                sbx_proto::sbxd::InstanceStatus::try_from(state.status),
+                Ok(sbx_proto::sbxd::InstanceStatus::Running)
+            );
+            if running
+                && !state.profile_id.is_empty()
+                && let Ok(eid) = EntityId::new(&state.profile_id)
+                && let Ok(Some(compiled)) = self.store.load_compiled(&eid)
+                && let Some(url) =
+                    extract_local_proxy_url_from_compiled(&compiled.canonical_json)
+            {
+                return Some(url);
+            }
+        }
+        if let Ok(proxy) = daemon.get_system_proxy().await
+            && proxy.enabled
+            && proxy.port > 0
+            && !proxy.host.trim().is_empty()
+        {
+            let host = proxy.host.trim();
+            let formatted = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_owned()
+            };
+            return Some(format!("http://{formatted}:{}", proxy.port));
+        }
+        None
+    }
+
+    pub(crate) async fn install_elevated_service(&self) -> Result<String, String> {
+        let sbxd_bin = discover_sbxd_binary().ok_or_else(|| {
+            "standalone `sbxd` binary not found next to app or in PATH; build or install `sbxd` first"
+                .to_owned()
+        })?;
+        let socket_path = default_privileged_socket_path();
+        let status = tokio::task::spawn_blocking(move || {
+            sbx_daemon::platform::install_elevated_service_with_elevation(
+                &sbxd_bin,
+                None,
+                &socket_path,
+            )
+        })
+        .await
+        .map_err(|e| format!("installElevatedService task failed: {e}"))??;
+
+        if status.installed && status.running {
+            let _ = self.ensure_local_daemon(None).await;
+        }
+        serde_json::to_string(&service_install_status_to_value(&status))
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn uninstall_elevated_service(&self) -> Result<String, String> {
+        let sbxd_bin = discover_sbxd_binary().ok_or_else(|| {
+            "standalone `sbxd` binary not found next to app or in PATH; build or install `sbxd` first"
+                .to_owned()
+        })?;
+        let status = tokio::task::spawn_blocking(move || {
+            sbx_daemon::platform::uninstall_elevated_service_with_elevation(&sbxd_bin)
+        })
+        .await
+        .map_err(|e| format!("uninstallElevatedService task failed: {e}"))??;
+
+        let _ = self.ensure_local_daemon(None).await;
+        serde_json::to_string(&service_install_status_to_value(&status))
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn check_and_refresh_due_sources(&self) -> Vec<Value> {
+        let mut events = Vec::new();
+        let Ok(sources) = self.store.list_sources() else {
+            return events;
+        };
+        let now_ms = now_unix_ms();
+
+        for source in sources {
+            if self.is_disposed() {
+                break;
+            }
+            if !source.enabled || !source.kind.is_remote() {
+                continue;
+            }
+            let Some(interval_secs) = source.kind.update_interval_secs() else {
+                continue;
+            };
+            if interval_secs < 60 {
+                continue;
+            }
+            let interval_ms = i64::try_from(interval_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+            let existing = self.store.get_snapshot(&source.id).ok().flatten();
+            let prev_hash = existing.as_ref().map(|s| s.content_hash.clone());
+            let is_due = match &existing {
+                Some(snap) => now_ms.saturating_sub(snap.fetched_at_unix_ms) >= interval_ms,
+                None => true,
+            };
+            if !is_due {
+                continue;
+            }
+
+            let source_id_str = source.id.as_str().to_owned();
+            match self.fetch_remote_source(&source_id_str).await {
+                Ok(result) => {
+                    let changed = !result.not_modified
+                        && prev_hash.as_deref() != Some(result.content_hash.as_str());
+                    let mut reloaded = false;
+                    let mut reload_error: Option<String> = None;
+
+                    if changed
+                        && self
+                            .store
+                            .load_settings()
+                            .map(|s| s.auto_reload_on_source_update)
+                            .unwrap_or(true)
+                    {
+                        if let Some((running_profile_id, sys_proxy_enabled)) =
+                            self.running_profile_referencing_source(&source.id).await
+                        {
+                            match self
+                                .start_or_reload_profile(
+                                    &running_profile_id,
+                                    Some(sys_proxy_enabled),
+                                    true,
+                                )
+                                .await
+                            {
+                                Ok(act) if act.ok => {
+                                    reloaded = true;
+                                }
+                                Ok(act) => {
+                                    reload_error = Some(act.message);
+                                }
+                                Err(err) => {
+                                    reload_error = Some(err);
+                                }
+                            }
+                        }
+                    }
+
+                    events.push(json!({
+                        "sourceId": source_id_str,
+                        "sourceName": source.name,
+                        "status": if result.not_modified { "not_modified" } else { "updated" },
+                        "changed": changed,
+                        "reloaded": reloaded,
+                        "outboundsCount": result.outbounds_count,
+                        "endpointsCount": result.endpoints_count,
+                        "error": reload_error,
+                    }));
+                }
+                Err(err) => {
+                    events.push(json!({
+                        "sourceId": source_id_str,
+                        "sourceName": source.name,
+                        "status": "error",
+                        "changed": false,
+                        "reloaded": false,
+                        "error": err,
+                    }));
+                }
+            }
+        }
+        events
+    }
+
+    async fn running_profile_referencing_source(
+        &self,
+        source_id: &EntityId,
+    ) -> Option<(String, bool)> {
+        let mut daemon = self.daemon_client().await.ok()?;
+        let state = daemon.get_instance_state().await.ok()?;
+        if sbx_proto::sbxd::InstanceStatus::try_from(state.status).ok()
+            != Some(sbx_proto::sbxd::InstanceStatus::Running)
+        {
+            return None;
+        }
+        let pid = EntityId::new(&state.profile_id).ok()?;
+        let profile = self.store.get_profile(&pid).ok()?;
+        match profile.mode {
+            ProfileMode::Composed { sources, .. } if sources.iter().any(|s| s == source_id) => {
+                Some((state.profile_id, state.system_proxy_enabled))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn attribute_error_json(
@@ -916,14 +1153,11 @@ impl ClientState {
     pub(crate) async fn fetch_remote_source(&self, source_id: &str) -> Result<ImportResultJs, String> {
         let id = parse_entity_id(source_id)?;
         let source = self.store.get_source(&id).map_err(|e| e.to_string())?;
-        let url = match &source.kind {
-            SourceKind::RemoteJson { url, .. } | SourceKind::RemoteUriList { url, .. } => {
-                url.trim().to_owned()
-            }
-            SourceKind::Manual => {
-                return Err(format!("source `{id}` is manual and has no remote URL"));
-            }
-        };
+        let url = source
+            .kind
+            .url()
+            .map(|u| u.trim().to_owned())
+            .ok_or_else(|| format!("source `{id}` is manual and has no remote URL"))?;
 
         let redacted_url = redact_url_for_error(&url);
         let parsed_url =
@@ -935,6 +1169,16 @@ impl ClientState {
             ));
         }
 
+        let user_agent = match source.kind.user_agent().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(custom) => {
+                if custom.chars().any(|c| c.is_control()) {
+                    return Err("custom user_agent must not contain control characters".to_owned());
+                }
+                custom.to_owned()
+            }
+            None => concat!("sbx/", env!("CARGO_PKG_VERSION")).to_owned(),
+        };
+
         let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
             match validate_redirect_target(attempt.url(), attempt.previous()) {
                 Ok(()) => attempt.follow(),
@@ -945,15 +1189,38 @@ impl ClientState {
             }
         });
 
-        let client = reqwest::Client::builder()
+        let mut client_builder = reqwest::Client::builder()
             .timeout(REMOTE_FETCH_TIMEOUT)
             .connect_timeout(Duration::from_secs(15))
             .redirect(redirect_policy)
-            .user_agent(concat!("sbx/", env!("CARGO_PKG_VERSION")))
+            .user_agent(user_agent);
+
+        if source.kind.use_proxy() {
+            let proxy_url = self.resolve_active_local_proxy_url().await.ok_or_else(|| {
+                "source is configured to fetch via proxy, but no active local proxy inbound (mixed/http/socks) is running"
+                    .to_owned()
+            })?;
+            let proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| format!("invalid local proxy URL `{proxy_url}`: {e}"))?;
+            client_builder = client_builder.proxy(proxy);
+        }
+
+        let client = client_builder
             .build()
             .map_err(|e| format!("failed to build HTTP client: {}", e.without_url()))?;
 
-        let response = client.get(parsed_url).send().await.map_err(|e| {
+        let existing_snapshot = self.store.get_snapshot(&id).ok().flatten();
+        let mut req = client.get(parsed_url);
+        if let Some(etag) = existing_snapshot
+            .as_ref()
+            .and_then(|s| s.etag.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+
+        let response = req.send().await.map_err(|e| {
             format!(
                 "HTTP request to `{redacted_url}` failed: {}",
                 e.without_url()
@@ -961,17 +1228,55 @@ impl ClientState {
         })?;
 
         let status = response.status();
-        if !status.is_success() {
-            return Err(format!(
-                "remote source `{redacted_url}` returned HTTP {status}"
-            ));
-        }
-
         let etag = response
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_owned());
+        let subscription_info = extract_subscription_info_from_headers(response.headers());
+        let now = now_unix_ms();
+
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            let Some(mut cached) = existing_snapshot else {
+                return Err(format!(
+                    "remote source `{redacted_url}` returned HTTP 304 Not Modified without a cached snapshot"
+                ));
+            };
+            cached.fetched_at_unix_ms = now;
+            if etag.is_some() {
+                cached.etag = etag;
+            }
+            if subscription_info.is_some() {
+                cached.subscription_info = subscription_info;
+            }
+            let outbounds_count = cached.outbounds.len() as u32;
+            let endpoints_count = cached.endpoints.len() as u32;
+            let content_hash = cached.content_hash.clone();
+            let subscription_info_json = cached
+                .subscription_info
+                .as_ref()
+                .and_then(|info| serde_json::to_string(info).ok());
+            self.store
+                .save_snapshot(&cached)
+                .map_err(|e| e.to_string())?;
+            return Ok(ImportResultJs {
+                source_id: id.as_str().to_owned(),
+                format: "not-modified".to_owned(),
+                outbounds_count,
+                endpoints_count,
+                warnings: Vec::new(),
+                content_hash,
+                fetched_at_unix_ms: now,
+                not_modified: true,
+                subscription_info_json,
+            });
+        }
+
+        if !status.is_success() {
+            return Err(format!(
+                "remote source `{redacted_url}` returned HTTP {status}"
+            ));
+        }
 
         if let Some(len) = response.content_length() {
             if len > MAX_RAW_BYTES as u64 {
@@ -999,8 +1304,13 @@ impl ClientState {
         let warnings = imported.warnings.clone();
         let outbounds_count = imported.outbounds.len() as u32;
         let endpoints_count = imported.endpoints.len() as u32;
-        let now = now_unix_ms();
-        let snapshot = build_snapshot(id.clone(), now, imported, etag);
+        let merged_sub_info = subscription_info
+            .or_else(|| existing_snapshot.and_then(|s| s.subscription_info));
+        let subscription_info_json = merged_sub_info
+            .as_ref()
+            .and_then(|info| serde_json::to_string(info).ok());
+        let snapshot =
+            build_snapshot_with_metadata(id.clone(), now, imported, etag, merged_sub_info);
         let content_hash = snapshot.content_hash.clone();
 
         self.store
@@ -1015,6 +1325,8 @@ impl ClientState {
             warnings,
             content_hash,
             fetched_at_unix_ms: now,
+            not_modified: false,
+            subscription_info_json,
         })
     }
 
@@ -1397,6 +1709,45 @@ impl ClientState {
         let _spawn_guard = self.daemon_spawn_lock.lock().await;
         if self.is_disposed() {
             return Err("client has been disposed".to_owned());
+        }
+
+        // When using the default Local target in a non-isolated workspace, prefer a running
+        // privileged system `sbxd` daemon if installed so TUN mode works out of the box.
+        if is_default_user_socket && !self.custom_state_dir && !is_ephemeral_test_process() {
+            let privileged_socket = default_privileged_socket_path();
+            if privileged_socket != socket_path
+                && let Ok(mut daemon) = DaemonClient::connect_socket(&privileged_socket).await
+            {
+                let prev_to_shutdown = {
+                    let mut embedded_guard = self
+                        .embedded_daemon
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    embedded_guard.take()
+                };
+                if let Some(prev) = prev_to_shutdown {
+                    prev.shutdown_async().await;
+                }
+
+                let instance = daemon.connect_instance().await.ok();
+                let instance_available = instance.is_some();
+                self.install_active_target_if_current(
+                    req_seq,
+                    TargetClient::Local { daemon, instance },
+                )
+                .await?;
+                return Ok(TargetStatusJs {
+                    target_id,
+                    target_name,
+                    target_kind: "local".to_owned(),
+                    connected: true,
+                    daemon_available: true,
+                    instance_available,
+                    socket_path: Some(privileged_socket.display().to_string()),
+                    remote_url: None,
+                    detail: Some("attached to privileged system sbxd".to_owned()),
+                });
+            }
         }
 
         // First try connecting to an existing daemon at socket_path.
@@ -1968,6 +2319,95 @@ fn compiled_to_js(
         has_tun: compiled.has_tun,
         compiled_path,
     })
+}
+
+fn extract_subscription_info_from_headers(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<SubscriptionUserInfo> {
+    let mut info = headers
+        .get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_subscription_userinfo)
+        .unwrap_or_default();
+
+    if let Some(hours) = headers
+        .get("profile-update-interval")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&h| h > 0)
+    {
+        info.profile_update_interval_hours = Some(hours);
+    }
+
+    if let Some(raw_url) = headers
+        .get("profile-web-page-url")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(parsed) = reqwest::Url::parse(raw_url)
+        && matches!(parsed.scheme(), "http" | "https")
+    {
+        info.profile_web_page_url = Some(raw_url.to_owned());
+    }
+
+    if info.is_empty() { None } else { Some(info) }
+}
+
+fn extract_local_proxy_url_from_compiled(canonical_json: &str) -> Option<String> {
+    let doc: Value = serde_json::from_str(canonical_json).ok()?;
+    let inbounds = doc.get("inbounds")?.as_array()?;
+    for preferred_type in ["mixed", "http", "socks"] {
+        for inbound in inbounds {
+            if inbound.get("type").and_then(Value::as_str) != Some(preferred_type) {
+                continue;
+            }
+            let Some(port_u64) = inbound.get("listen_port").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Ok(port) = u16::try_from(port_u64) else {
+                continue;
+            };
+            if port == 0 {
+                continue;
+            }
+            let raw_listen = inbound
+                .get("listen")
+                .and_then(Value::as_str)
+                .unwrap_or("127.0.0.1")
+                .trim();
+            let stripped = raw_listen
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(raw_listen);
+            let resolved_host = if stripped.is_empty() || stripped == "0.0.0.0" || stripped == "::" {
+                Some("127.0.0.1".to_owned())
+            } else if stripped == "::1" {
+                Some("[::1]".to_owned())
+            } else if stripped.eq_ignore_ascii_case("localhost") {
+                Some("localhost".to_owned())
+            } else if stripped
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+            {
+                if stripped.contains(':') {
+                    Some(format!("[{stripped}]"))
+                } else {
+                    Some(stripped.to_owned())
+                }
+            } else {
+                None
+            };
+            if let Some(host) = resolved_host {
+                let scheme = if preferred_type == "socks" {
+                    "socks5h"
+                } else {
+                    "http"
+                };
+                return Some(format!("{scheme}://{host}:{port}"));
+            }
+        }
+    }
+    None
 }
 
 fn extract_local_proxy_endpoint_from_compiled(canonical_json: &str) -> Option<(String, u16)> {
@@ -2908,6 +3348,13 @@ fn import_remote_source_payload(
         }
         SourceKind::RemoteJson { .. } => {
             let importer = SingBoxJsonImporter;
+            let nodes = importer.import_nodes(raw).map_err(|e| e.to_string())?;
+            (importer.id().to_owned(), nodes)
+        }
+        SourceKind::RemoteClashYaml { .. } => {
+            // S-3: Force ClashYamlImporter ONLY so a Clash YAML subscription cannot inject
+            // native sing-box JSON execution/path fields.
+            let importer = ClashYamlImporter;
             let nodes = importer.import_nodes(raw).map_err(|e| e.to_string())?;
             (importer.id().to_owned(), nodes)
         }
@@ -3993,11 +4440,30 @@ mod tests {
         let uri_kind = SourceKind::RemoteUriList {
             url: "https://sub.example.com/uris".to_owned(),
             update_interval_secs: None,
+            use_proxy: false,
+            user_agent: None,
         };
         assert!(
             import_remote_source_payload(&uri_kind, json_tor_payload).is_err(),
             "RemoteUriList must reject native JSON payloads"
         );
+
+        // RemoteClashYaml MUST ONLY accept Clash YAML `proxies:` payloads.
+        let clash_kind = SourceKind::RemoteClashYaml {
+            url: "https://sub.example.com/clash.yaml".to_owned(),
+            update_interval_secs: None,
+            use_proxy: false,
+            user_agent: None,
+        };
+        assert!(
+            import_remote_source_payload(&clash_kind, json_tor_payload).is_err(),
+            "RemoteClashYaml must reject native sing-box JSON payloads"
+        );
+        let valid_clash = "proxies:\n  - name: S1\n    type: socks5\n    server: 198.51.100.10\n    port: 1080\n";
+        let (clash_fmt, clash_nodes) =
+            import_remote_source_payload(&clash_kind, valid_clash).expect("valid clash yaml");
+        assert_eq!(clash_fmt, "clash-yaml");
+        assert_eq!(clash_nodes.outbounds.len(), 1);
 
         // Soft-error HTML page yielding 0 nodes must return Err instead of wiping cached snapshot.
         let html_notice = "<html><body>Subscription expired</body></html>";
@@ -4008,6 +4474,8 @@ mod tests {
             url: "https://sub.example.com/config.json".to_owned(),
             http_client: None,
             update_interval_secs: None,
+            use_proxy: false,
+            user_agent: None,
         };
         assert!(
             import_remote_source_payload(&json_kind, empty_json).is_err(),
@@ -4298,5 +4766,67 @@ mod tests {
         std::fs::write(&non_exec, b"data").expect("write non_exec");
         std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         assert!(validate_sing_box_binary_candidate(&non_exec, true).is_none());
+    }
+
+    #[test]
+    fn subscription_headers_and_local_proxy_url_and_tun_override_work() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "subscription-userinfo",
+            "upload=100; download=200; total=1000; expire=1798761600"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("profile-update-interval", "12".parse().unwrap());
+        headers.insert(
+            "profile-web-page-url",
+            "https://portal.example.com/account".parse().unwrap(),
+        );
+        let info = extract_subscription_info_from_headers(&headers).expect("parsed info");
+        assert_eq!(info.upload_bytes, Some(100));
+        assert_eq!(info.download_bytes, Some(200));
+        assert_eq!(info.total_bytes, Some(1000));
+        assert_eq!(info.expire_unix_secs, Some(1_798_761_600));
+        assert_eq!(info.profile_update_interval_hours, Some(12));
+        assert_eq!(
+            info.profile_web_page_url.as_deref(),
+            Some("https://portal.example.com/account")
+        );
+
+        let mixed_cfg = r#"{"inbounds":[{"type":"mixed","tag":"m","listen":"127.0.0.1","listen_port":7890}]}"#;
+        assert_eq!(
+            extract_local_proxy_url_from_compiled(mixed_cfg).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        let socks_cfg = r#"{"inbounds":[{"type":"socks","tag":"s","listen":"::1","listen_port":1080}]}"#;
+        assert_eq!(
+            extract_local_proxy_url_from_compiled(socks_cfg).as_deref(),
+            Some("socks5h://[::1]:1080")
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("config").display().to_string();
+        let st = dir.path().join("state").display().to_string();
+        let client = ClientState::open(Some(cfg), Some(st)).expect("open workspace");
+
+        let default_compile = client
+            .compile_profile_by_id("default")
+            .expect("compile default");
+        assert!(!default_compile.has_tun);
+
+        let mut settings = client.store.load_settings().expect("load settings");
+        settings.tun_override = Some(true);
+        client.store.save_settings(&settings).expect("save settings");
+        let tun_on_compile = client
+            .compile_profile_by_id("default")
+            .expect("compile with tun_override=Some(true)");
+        assert!(tun_on_compile.has_tun);
+
+        settings.tun_override = Some(false);
+        client.store.save_settings(&settings).expect("save settings");
+        let tun_off_compile = client
+            .compile_profile_by_id("default")
+            .expect("compile with tun_override=Some(false)");
+        assert!(!tun_off_compile.has_tun);
     }
 }

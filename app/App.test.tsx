@@ -985,3 +985,72 @@ test("GroupsScreen helpers sort by delay, format timestamps, and distinguish tim
   expect(itemDelayBadge(items[4]!, true, false)).toEqual({ label: "250ms", tone: "warn" });
   expect(itemDelayBadge(items[1]!, true, false)).toEqual({ label: "620ms", tone: "error" });
 });
+
+test("supports Clash YAML import, TUN mode toggle, and Elevated Service controls in GUI & TUI", async () => {
+  const tmpBase = (process.env.TMPDIR || process.env.TEMP || "/tmp").replace(/\/+$/, "");
+  const tmpRoot = `${tmpBase}/sbx-p0-ui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const prevCfg = process.env.SBX_CONFIG_DIR;
+  const prevState = process.env.SBX_STATE_DIR;
+  process.env.SBX_CONFIG_DIR = `${tmpRoot}/config`;
+  process.env.SBX_STATE_DIR = `${tmpRoot}/state`;
+
+  try {
+    const app = await open("./App.tsx");
+    await app.waitFor("Runtime Status");
+
+    // 1. Dashboard TUN Mode switch persists tun_override when Instance is stopped
+    await app.waitFor("TUN Mode");
+    await app.press("id:dashboard-tun-switch");
+    await app.waitFor("TUN mode enabled (will apply when Instance starts)");
+    await app.press("id:dashboard-tun-switch");
+    await app.waitFor("TUN mode disabled (will apply when Instance starts)");
+
+    // 2. Sources screen exposes Remote Clash YAML, Custom User-Agent, Fetch via Proxy, and imports Clash YAML
+    await app.press("id:nav-sources");
+    await app.waitFor("+ New Source");
+    await app.press("id:btn-new-source");
+    await app.press("id:chip-source-kind-remote_clash_yaml");
+    await app.waitFor("Custom User-Agent (optional)");
+    await app.waitFor("Fetch via Active Local Proxy");
+
+    await app.type("id:input-source-id", "clash-sub-test");
+    await app.type("id:input-source-name", "Clash Sub");
+    await app.type("id:input-source-url", "https://example.com/clash.yaml");
+    await app.type("id:input-source-user-agent", "clash-verge/v2.0");
+    await app.press("id:btn-save-source");
+    await app.waitFor("clash-sub-test");
+
+    // Import Clash YAML payload directly into the created Source
+    const clashYaml = [
+      "proxies:",
+      "  - name: Tokyo-Hy2",
+      "    type: hysteria2",
+      "    server: jp.example.com",
+      "    port: 443",
+      "    password: secret",
+      "    sni: jp.example.com",
+    ].join("\n");
+    await app.type("id:input-import-nodes", clashYaml);
+    await app.press("id:btn-import-nodes");
+    await app.waitFor("Detected format: clash-yaml");
+    await app.waitFor("Tokyo-Hy2");
+
+    // 3. Tools -> Settings exposes Elevated Service installation controls and Auto-Reload toggle
+    await app.press("id:nav-tools");
+    await app.waitFor("Diagnostics");
+    await app.press("id:tools-tab-settings");
+    await app.waitFor("Auto-Reload on Source Update");
+    await app.waitFor("Elevated Daemon Integration:");
+  } finally {
+    if (prevCfg === undefined) {
+      delete process.env.SBX_CONFIG_DIR;
+    } else {
+      process.env.SBX_CONFIG_DIR = prevCfg;
+    }
+    if (prevState === undefined) {
+      delete process.env.SBX_STATE_DIR;
+    } else {
+      process.env.SBX_STATE_DIR = prevState;
+    }
+  }
+});

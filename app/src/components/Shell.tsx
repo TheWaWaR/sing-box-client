@@ -167,6 +167,10 @@ function detectClipboardPayload(raw: string): ClipboardPayloadKind {
     }
   }
 
+  if (/^\s*proxies\s*:/m.test(trimmed)) {
+    return "nodes";
+  }
+
   if (hasProxyUriLine(trimmed)) {
     return "nodes";
   }

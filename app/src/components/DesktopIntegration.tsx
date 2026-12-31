@@ -129,6 +129,12 @@ function handleDeepLink(store: AppStore, rawUrl: string, showWindow: () => void)
     }
     const displayName = labelFromHash || labelFromParam || parsedRemote.hostname || "Deep Link";
     const formatParam = parsed.searchParams.get("format")?.toLowerCase();
+    const remoteFormat =
+      formatParam === "json"
+        ? "json"
+        : formatParam === "clash" || formatParam === "yaml" || formatParam === "clash_yaml"
+          ? "clash_yaml"
+          : undefined;
     store.queuePendingImport({
       origin: "deeplink",
       kind: "remote_source",
@@ -136,7 +142,7 @@ function handleDeepLink(store: AppStore, rawUrl: string, showWindow: () => void)
       suggestedName: displayName,
       displayTarget: `${parsedRemote.protocol}//${parsedRemote.host}${parsedRemote.pathname}${parsedRemote.search ? "?<redacted>" : ""}`,
       remoteUrl,
-      remoteFormat: formatParam === "json" ? "json" : undefined,
+      remoteFormat,
       insecureHttp: parsedRemote.protocol === "http:",
     });
     return;
@@ -422,6 +428,15 @@ export function installDesktopIntegration(store: AppStore): () => void {
           submenu: selectorSubmenu,
         },
       { type: "separator" },
+      {
+        label: "TUN Mode",
+        checked: running ? state.tunActive : Boolean(settings.tun_override),
+        disabled: busy || !canManageLifecycle,
+        onSelect: () => {
+          const curTun = running ? state.tunActive : Boolean(settings.tun_override);
+          void store.toggleTun(!curTun);
+        },
+      },
       {
         label: "System Proxy",
         checked: Boolean(proxy?.enabled),

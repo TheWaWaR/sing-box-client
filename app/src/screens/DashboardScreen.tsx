@@ -491,7 +491,7 @@ export function DashboardScreen(props: { store: AppStore }) {
       </SectionCard>
 
       {/* Quick Controls Card */}
-      <SectionCard title="Quick Controls" subtitle="Clash mode and OS system proxy">
+      <SectionCard title="Quick Controls" subtitle="Clash mode, TUN mode, and OS system proxy">
         <View class="flex-col gap-1.5" style={{ minWidth: 0 }}>
           <Text
             class="text-xs text-muted-foreground"
@@ -525,6 +525,34 @@ export function DashboardScreen(props: { store: AppStore }) {
               </Each>
             </View>
           </If>
+        </View>
+
+        <View style={{ minWidth: 0 }}>
+          <FieldSwitch
+            label="TUN Mode"
+            checked={
+              store.instanceState().status === "running" ||
+              store.instanceState().status === "reloading"
+                ? store.instanceState().tunActive
+                : Boolean(store.settings().tun_override)
+            }
+            disabled={store.busy() || !daemonAvailable()}
+            description={
+              !daemonAvailable()
+                ? "Unavailable on Remote Targets"
+                : store.daemonInfo()?.privilegeMode === "system"
+                  ? "System virtual network interface (privileged sbxd active)"
+                  : "System virtual network interface (install Elevated Daemon in Tools → Settings if permission denied)"
+            }
+            onChange={(checked) => {
+              if (!daemonAvailable()) {
+                store.showError("TUN Mode requires a connected Local Target.");
+                return;
+              }
+              void store.toggleTun(checked);
+            }}
+            testId="dashboard-tun-switch"
+          />
         </View>
 
         <View style={{ minWidth: 0 }}>

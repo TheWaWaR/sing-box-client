@@ -127,11 +127,22 @@ export type SourceKindPayload =
       url: string;
       http_client?: string | null;
       update_interval_secs?: number | null;
+      use_proxy?: boolean;
+      user_agent?: string | null;
     }
   | {
       kind: "remote_uri_list";
       url: string;
       update_interval_secs?: number | null;
+      use_proxy?: boolean;
+      user_agent?: string | null;
+    }
+  | {
+      kind: "remote_clash_yaml";
+      url: string;
+      update_interval_secs?: number | null;
+      use_proxy?: boolean;
+      user_agent?: string | null;
     }
   | {
       kind: "manual";
@@ -144,11 +155,22 @@ export type SourceRecord = {
   notes?: string | null;
 } & SourceKindPayload;
 
+export interface SubscriptionUserInfo {
+  upload_bytes?: number | null;
+  download_bytes?: number | null;
+  total_bytes?: number | null;
+  expire_unix_secs?: number | null;
+  profile_update_interval_hours?: number | null;
+  profile_web_page_url?: string | null;
+}
+
 export interface SnapshotSummary {
   fetchedAtUnixMs: number;
   outboundsCount: number;
   endpointsCount: number;
+  etag?: string | null;
   contentHash: string;
+  subscriptionInfo?: SubscriptionUserInfo | null;
 }
 
 export interface PendingImport {
@@ -158,7 +180,7 @@ export interface PendingImport {
   suggestedName: string;
   displayTarget: string;
   remoteUrl?: string;
-  remoteFormat?: "json" | "uri_list";
+  remoteFormat?: "json" | "uri_list" | "clash_yaml";
   rawPayload?: string;
   insecureHttp?: boolean;
 }
@@ -175,6 +197,7 @@ export interface SourceSnapshot {
   endpoints: Record<string, unknown>[];
   etag?: string | null;
   content_hash: string;
+  subscription_info?: SubscriptionUserInfo | null;
 }
 
 export type ProfileModePayload =
@@ -219,6 +242,8 @@ export interface AppSettings {
   daemon_autostart: boolean;
   gui_autostart: boolean;
   close_to_tray: boolean;
+  tun_override?: boolean | null;
+  auto_reload_on_source_update?: boolean;
 }
 
 export interface SourceOrigin {

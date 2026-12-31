@@ -10,7 +10,12 @@ import {
   StatusBadge,
 } from "../components/Primitives";
 import type { AppStore } from "../state";
-import type { SourceRecord, SourceWithSummary } from "../types";
+import {
+  formatBytes,
+  type SourceRecord,
+  type SourceWithSummary,
+  type SubscriptionUserInfo,
+} from "../types";
 import { getSourcesDraftSession, type SourcesPendingSwitch } from "./authoringDrafts";
 
 type SourceKindTag = SourceRecord["kind"];
@@ -19,6 +24,7 @@ const SOURCE_KINDS: ReadonlyArray<{ kind: SourceKindTag; label: string }> = [
   { kind: "manual", label: "Manual" },
   { kind: "remote_json", label: "Remote JSON" },
   { kind: "remote_uri_list", label: "Remote URI List" },
+  { kind: "remote_clash_yaml", label: "Remote Clash YAML" },
 ];
 
 // Lazy-load snapshots above this threshold and window rendered rows per page (F-9).
@@ -28,7 +34,48 @@ const SNAPSHOT_PAGE_SIZE = 40;
 function kindBadgeLabel(kind: SourceKindTag): string {
   if (kind === "remote_json") return "remote_json";
   if (kind === "remote_uri_list") return "remote_uri_list";
+  if (kind === "remote_clash_yaml") return "remote_clash_yaml";
   return "manual";
+}
+
+function formatSubscriptionMeta(info: SubscriptionUserInfo): {
+  quotaText: string | null;
+  percentUsed: number | null;
+  expireText: string | null;
+  expireTone: "ok" | "warn" | "error" | "muted";
+} {
+  const up = info.upload_bytes ?? 0;
+  const down = info.download_bytes ?? 0;
+  const used = up + down;
+  const total = info.total_bytes ?? null;
+  let quotaText: string | null = null;
+  let percentUsed: number | null = null;
+  if (total !== null && total > 0) {
+    const remaining = Math.max(0, total - used);
+    percentUsed = Math.min(100, Math.round((used / total) * 100));
+    quotaText = `${formatBytes(used)} / ${formatBytes(total)} (${formatBytes(remaining)} left)`;
+  } else if (info.upload_bytes != null || info.download_bytes != null) {
+    quotaText = `Used ${formatBytes(used)} (↑ ${formatBytes(up)} · ↓ ${formatBytes(down)})`;
+  }
+
+  let expireText: string | null = null;
+  let expireTone: "ok" | "warn" | "error" | "muted" = "muted";
+  if (info.expire_unix_secs != null && info.expire_unix_secs > 0) {
+    const expireMs = info.expire_unix_secs * 1000;
+    const diffDays = Math.ceil((expireMs - Date.now()) / (86_400 * 1000));
+    const dateStr = new Date(expireMs).toISOString().slice(0, 10);
+    if (diffDays <= 0) {
+      expireText = `Expired ${dateStr}`;
+      expireTone = "error";
+    } else if (diffDays <= 7) {
+      expireText = `Expires ${dateStr} (${diffDays}d)`;
+      expireTone = "warn";
+    } else {
+      expireText = `Expires ${dateStr} (${diffDays}d)`;
+      expireTone = "ok";
+    }
+  }
+  return { quotaText, percentUsed, expireText, expireTone };
 }
 
 function formatTimestamp(unixMs: number): string {
@@ -85,6 +132,8 @@ export function SourcesScreen(props: { store: AppStore }) {
     draftUrl,
     draftHttpClient,
     draftUpdateInterval,
+    draftUseProxy,
+    draftUserAgent,
     draftEnabled,
     draftNotes,
     formError,
@@ -115,6 +164,8 @@ export function SourcesScreen(props: { store: AppStore }) {
       draftUrl(),
       draftHttpClient(),
       draftUpdateInterval(),
+      draftUseProxy(),
+      draftUserAgent(),
       draftEnabled(),
       draftNotes(),
     ]);
@@ -178,16 +229,22 @@ export function SourcesScreen(props: { store: AppStore }) {
       draftUpdateInterval.set(
         src.update_interval_secs != null ? String(src.update_interval_secs) : "",
       );
-    } else if (src.kind === "remote_uri_list") {
+      draftUseProxy.set(Boolean(src.use_proxy));
+      draftUserAgent.set(src.user_agent ?? "");
+    } else if (src.kind === "remote_uri_list" || src.kind === "remote_clash_yaml") {
       draftUrl.set(src.url);
       draftHttpClient.set("");
       draftUpdateInterval.set(
         src.update_interval_secs != null ? String(src.update_interval_secs) : "",
       );
+      draftUseProxy.set(Boolean(src.use_proxy));
+      draftUserAgent.set(src.user_agent ?? "");
     } else {
       draftUrl.set("");
       draftHttpClient.set("");
       draftUpdateInterval.set("");
+      draftUseProxy.set(false);
+      draftUserAgent.set("");
     }
     cleanSourceSig.set(computeSourceSignature());
   }
@@ -213,6 +270,8 @@ export function SourcesScreen(props: { store: AppStore }) {
     draftUrl.set("");
     draftHttpClient.set("");
     draftUpdateInterval.set("");
+    draftUseProxy.set(false);
+    draftUserAgent.set("");
     draftEnabled.set(true);
     draftNotes.set("");
     // Always clear transient import & filter inputs when starting a new Source (F-3).
@@ -313,6 +372,8 @@ export function SourcesScreen(props: { store: AppStore }) {
         formError.set("URL is required for remote Sources.");
         return false;
       }
+      const useProxy = draftUseProxy();
+      const userAgent = draftUserAgent().trim() || null;
       if (kind === "remote_json") {
         record = {
           id,
@@ -323,6 +384,20 @@ export function SourcesScreen(props: { store: AppStore }) {
           url,
           http_client: draftHttpClient().trim() || null,
           update_interval_secs: updateIntervalSecs,
+          use_proxy: useProxy,
+          user_agent: userAgent,
+        };
+      } else if (kind === "remote_clash_yaml") {
+        record = {
+          id,
+          name,
+          enabled: draftEnabled(),
+          notes: draftNotes().trim() || null,
+          kind: "remote_clash_yaml",
+          url,
+          update_interval_secs: updateIntervalSecs,
+          use_proxy: useProxy,
+          user_agent: userAgent,
         };
       } else {
         record = {
@@ -333,6 +408,8 @@ export function SourcesScreen(props: { store: AppStore }) {
           kind: "remote_uri_list",
           url,
           update_interval_secs: updateIntervalSecs,
+          use_proxy: useProxy,
+          user_agent: userAgent,
         };
       }
     }
@@ -384,6 +461,8 @@ export function SourcesScreen(props: { store: AppStore }) {
     draftUrl.set("");
     draftHttpClient.set("");
     draftUpdateInterval.set("");
+    draftUseProxy.set(false);
+    draftUserAgent.set("");
     draftEnabled.set(true);
     draftNotes.set("");
     importText.set("");
@@ -677,6 +756,54 @@ export function SourcesScreen(props: { store: AppStore }) {
                     />
                   </View>
                 </View>
+
+                <If when={Boolean(summary()?.subscriptionInfo)}>
+                  {() => {
+                    const meta = formatSubscriptionMeta(summary()!.subscriptionInfo!);
+                    return (
+                      <View style={{ gap: 4, minWidth: 0 }}>
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 6,
+                            minWidth: 0,
+                          }}
+                        >
+                          <If when={meta.quotaText !== null}>
+                            <Text
+                              class="text-muted-foreground"
+                              style={{
+                                fontSize: 11,
+                                fontFamily: "monospace",
+                                flexShrink: 1,
+                                minWidth: 0,
+                              }}
+                            >
+                              {meta.quotaText ?? ""}
+                            </Text>
+                          </If>
+                          <If when={meta.expireText !== null}>
+                            <StatusBadge label={meta.expireText ?? ""} tone={meta.expireTone} />
+                          </If>
+                        </View>
+                        <If when={meta.percentUsed !== null && !terminal}>
+                          <View
+                            class="h-1.5 w-full overflow-hidden rounded bg-muted"
+                            style={{ minWidth: 0, overflow: "hidden" }}
+                          >
+                            <View
+                              class="h-1.5 bg-primary"
+                              style={{ width: `${meta.percentUsed ?? 0}%` }}
+                            />
+                          </View>
+                        </If>
+                      </View>
+                    );
+                  }}
+                </If>
               </View>
             );
           }}
@@ -827,7 +954,7 @@ export function SourcesScreen(props: { store: AppStore }) {
               when={
                 !creatingNew() &&
                 Boolean(selectedId()) &&
-                (draftKind() === "remote_json" || draftKind() === "remote_uri_list")
+                draftKind() !== "manual"
               }
             >
               <ActionButton
@@ -977,6 +1104,31 @@ export function SourcesScreen(props: { store: AppStore }) {
                     testId="input-source-interval"
                   />
                 </View>
+                <View
+                  style={
+                    terminal
+                      ? { width: "100%", minWidth: 0 }
+                      : {
+                          flexGrow: 1,
+                          flexShrink: 1,
+                          flexBasis: 180,
+                          minWidth: 0,
+                          maxWidth: "100%",
+                        }
+                  }
+                >
+                  <FieldInput
+                    label="Custom User-Agent (optional)"
+                    value={draftUserAgent()}
+                    placeholder={
+                      draftKind() === "remote_clash_yaml"
+                        ? "default sbx/... (e.g. clash-verge/v2.0)"
+                        : "default sbx/..."
+                    }
+                    onChange={(v) => draftUserAgent.set(v)}
+                    testId="input-source-user-agent"
+                  />
+                </View>
                 <If when={draftKind() === "remote_json"}>
                   <View
                     style={
@@ -1000,6 +1152,13 @@ export function SourcesScreen(props: { store: AppStore }) {
                   </View>
                 </If>
               </View>
+              <FieldSwitch
+                label="Fetch via Active Local Proxy"
+                checked={draftUseProxy()}
+                onChange={(checked) => draftUseProxy.set(checked)}
+                description="Route subscription refresh through the running local sing-box proxy inbound"
+                testId="switch-source-use-proxy"
+              />
             </View>
           </If>
 
@@ -1093,7 +1252,7 @@ export function SourcesScreen(props: { store: AppStore }) {
       <If when={!creatingNew() && Boolean(selectedId())}>
         <SectionCard
           title={`Import Nodes into "${selectedId()}"`}
-          subtitle="Supports vless://, vmess://, ss://, trojan://, hy2://, tuic://, anytls://, wg://, base64 URI lists, or native sing-box JSON"
+          subtitle="Supports Clash/Mihomo YAML (proxies:), vless://, vmess://, ss://, trojan://, hy2://, tuic://, anytls://, wg://, base64 URI lists, or native sing-box JSON"
           actions={
             <View
               style={{

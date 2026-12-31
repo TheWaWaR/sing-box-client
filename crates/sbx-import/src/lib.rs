@@ -1,15 +1,17 @@
 //! Pluggable `Importer` boundary for translating external source formats into native
 //! sing-box >= 1.14 outbounds/endpoints or `Passthrough` Profiles (ADR-0001).
 
+mod clash_yaml;
 mod hash;
 mod jsonc;
 mod singbox_json;
 mod uri;
 
-use sbx_core::{EntityId, Profile, ProfileMode, SourceSnapshot};
+use sbx_core::{EntityId, Profile, ProfileMode, SourceSnapshot, SubscriptionUserInfo};
 use serde_json::Value;
 use thiserror::Error;
 
+pub use clash_yaml::ClashYamlImporter;
 pub use hash::canonical_content_hash;
 pub use jsonc::strip_jsonc;
 pub use singbox_json::SingBoxJsonImporter;
@@ -30,6 +32,8 @@ pub enum ImportError {
     UnsupportedFormat,
     #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid YAML: {0}")]
+    InvalidYaml(String),
     #[error("invalid URI `{uri}`: {reason}")]
     InvalidUri { uri: String, reason: String },
     #[error("empty import payload")]
@@ -80,10 +84,12 @@ impl ImporterRegistry {
         }
     }
 
-    /// Creates a registry populated with the built-in importers (`SingBoxJsonImporter`, `UriListImporter`).
+    /// Creates a registry populated with the built-in importers
+    /// (`SingBoxJsonImporter`, `ClashYamlImporter`, `UriListImporter`).
     pub fn with_builtins() -> Self {
         let mut reg = Self::new();
         reg.register(Box::new(SingBoxJsonImporter));
+        reg.register(Box::new(ClashYamlImporter));
         reg.register(Box::new(UriListImporter));
         reg
     }
@@ -215,12 +221,65 @@ fn check_host_exec_fields_recursive(value: &Value, pointer: &str) -> Result<(), 
     }
 }
 
+/// Parses a `Subscription-Userinfo` header value such as:
+/// `upload=1073741824; download=2147483648; total=107374182400; expire=1798761600`.
+pub fn parse_subscription_userinfo(header_value: &str) -> Option<SubscriptionUserInfo> {
+    let mut info = SubscriptionUserInfo::default();
+    for segment in header_value.split(';') {
+        let Some((raw_key, raw_val)) = segment.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "upload" => {
+                if let Ok(n) = val.parse::<u64>() {
+                    info.upload_bytes = Some(n);
+                }
+            }
+            "download" => {
+                if let Ok(n) = val.parse::<u64>() {
+                    info.download_bytes = Some(n);
+                }
+            }
+            "total" => {
+                if let Ok(n) = val.parse::<u64>() {
+                    info.total_bytes = Some(n);
+                }
+            }
+            "expire" => {
+                if let Ok(n) = val.parse::<i64>()
+                    && n > 0
+                {
+                    info.expire_unix_secs = Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    if info.is_empty() { None } else { Some(info) }
+}
+
 /// Builds a `SourceSnapshot` from imported nodes with a deterministic lowercase SHA-256 `content_hash`.
 pub fn build_snapshot(
     source_id: EntityId,
     fetched_at_unix_ms: i64,
     nodes: ImportedNodes,
     etag: Option<String>,
+) -> SourceSnapshot {
+    build_snapshot_with_metadata(source_id, fetched_at_unix_ms, nodes, etag, None)
+}
+
+/// Builds a `SourceSnapshot` including optional subscription traffic/expiration metadata.
+pub fn build_snapshot_with_metadata(
+    source_id: EntityId,
+    fetched_at_unix_ms: i64,
+    nodes: ImportedNodes,
+    etag: Option<String>,
+    subscription_info: Option<SubscriptionUserInfo>,
 ) -> SourceSnapshot {
     let content_hash = canonical_content_hash(&nodes.outbounds, &nodes.endpoints);
     SourceSnapshot {
@@ -230,5 +289,6 @@ pub fn build_snapshot(
         endpoints: nodes.endpoints,
         etag,
         content_hash,
+        subscription_info,
     }
 }

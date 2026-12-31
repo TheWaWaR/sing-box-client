@@ -1048,6 +1048,8 @@ export interface SourcesDraftSession {
   readonly draftUrl: Signal<string>;
   readonly draftHttpClient: Signal<string>;
   readonly draftUpdateInterval: Signal<string>;
+  readonly draftUseProxy: Signal<boolean>;
+  readonly draftUserAgent: Signal<string>;
   readonly draftEnabled: Signal<boolean>;
   readonly draftNotes: Signal<string>;
   readonly formError: Signal<string | null>;
@@ -1084,6 +1086,8 @@ export function getSourcesDraftSession(store: AppStore): SourcesDraftSession {
     draftUrl: signal(""),
     draftHttpClient: signal(""),
     draftUpdateInterval: signal(""),
+    draftUseProxy: signal(false),
+    draftUserAgent: signal(""),
     draftEnabled: signal(true),
     draftNotes: signal(""),
     formError: signal<string | null>(null),

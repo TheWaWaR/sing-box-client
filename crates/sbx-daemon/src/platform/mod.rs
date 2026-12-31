@@ -200,6 +200,118 @@ impl PlatformOps for UnsupportedPlatformOps {
     }
 }
 
+/// Safely single-quotes an argument for POSIX `/bin/sh` (`'foo'\''bar'`).
+pub(crate) fn posix_shell_quote(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Installs and starts the elevated system `sbxd` daemon directly (requires root/Administrator).
+pub fn install_elevated_service_direct(
+    sbxd_bin: &std::path::Path,
+    owner_uid: Option<u32>,
+    socket_path: &std::path::Path,
+) -> Result<ServiceInstallStatus, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::install_service_direct(sbxd_bin, owner_uid, socket_path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::install_service_direct(sbxd_bin, owner_uid, socket_path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = owner_uid;
+        windows::install_service_direct(sbxd_bin, socket_path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (sbxd_bin, owner_uid, socket_path);
+        Err("elevated service installation is not supported on this OS".to_owned())
+    }
+}
+
+/// Stops and removes the elevated system `sbxd` daemon directly (requires root/Administrator).
+pub fn uninstall_elevated_service_direct() -> Result<ServiceInstallStatus, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::uninstall_service_direct()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::uninstall_service_direct()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::uninstall_service_direct()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Err("elevated service uninstallation is not supported on this OS".to_owned())
+    }
+}
+
+/// Installs and starts the elevated system `sbxd` daemon, prompting for OS privilege elevation
+/// (`pkexec` on Linux, Administrator dialog on macOS, UAC `RunAs` on Windows) when needed.
+pub fn install_elevated_service_with_elevation(
+    sbxd_bin: &std::path::Path,
+    owner_uid: Option<u32>,
+    socket_path: &std::path::Path,
+) -> Result<ServiceInstallStatus, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::install_service_with_elevation(sbxd_bin, owner_uid, socket_path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::install_service_with_elevation(sbxd_bin, owner_uid, socket_path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = owner_uid;
+        windows::install_service_with_elevation(sbxd_bin, socket_path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (sbxd_bin, owner_uid, socket_path);
+        Err("elevated service installation is not supported on this OS".to_owned())
+    }
+}
+
+/// Stops and removes the elevated system `sbxd` daemon, prompting for OS privilege elevation
+/// when needed.
+pub fn uninstall_elevated_service_with_elevation(
+    sbxd_bin: &std::path::Path,
+) -> Result<ServiceInstallStatus, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::uninstall_service_with_elevation(sbxd_bin)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::uninstall_service_with_elevation(sbxd_bin)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::uninstall_service_with_elevation(sbxd_bin)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = sbxd_bin;
+        Err("elevated service uninstallation is not supported on this OS".to_owned())
+    }
+}
+
 /// Default loopback bypass domains merged into OS system proxy bypass lists.
 pub(crate) fn default_bypass_domains(extra: &[String]) -> Vec<String> {
     let mut domains = vec![
@@ -347,5 +459,31 @@ mod tests {
         assert!(plist.contains("/usr/local/bin/sbxd&amp;&lt;1&gt;"));
         assert!(plist.contains("/var/run/sbxd&quot;&apos;.sock"));
         assert!(macos::launchd_plist_template("/usr/local/bin/sbxd\n", 501, "/var/run/sbxd.sock").is_err());
+    }
+
+    #[test]
+    fn systemd_unit_includes_runtime_directory_and_windows_binpath_rejects_control_chars() {
+        let unit = linux::systemd_unit_template("/usr/bin/sbxd", 1000, "/run/sbxd/sbxd.sock")
+            .expect("valid template");
+        assert!(unit.contains("RuntimeDirectory=sbxd"));
+        assert!(unit.contains("RuntimeDirectoryMode=0755"));
+
+        let binpath = windows::windows_service_binpath(
+            r"C:\Program Files\sbx\sbxd.exe",
+            r"C:\ProgramData\sbxd",
+            r"\\.\pipe\sbxd-system",
+        )
+        .expect("valid windows binpath");
+        assert!(binpath.contains("--privileged"));
+        assert!(binpath.contains(r"\\.\pipe\sbxd-system"));
+        assert!(
+            windows::windows_service_binpath(
+                "C:\\sbxd.exe\n",
+                r"C:\ProgramData\sbxd",
+                r"\\.\pipe\sbxd-system"
+            )
+            .is_err()
+        );
+        assert_eq!(posix_shell_quote("a'b c"), "'a'\\''b c'");
     }
 }

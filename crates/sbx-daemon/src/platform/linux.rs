@@ -233,6 +233,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+RuntimeDirectory=sbxd
+RuntimeDirectoryMode=0755
 ExecStart={escaped_bin} run --privileged --owner-uid {owner_uid} --state-dir /var/lib/sbxd --socket {escaped_sock}
 Restart=on-failure
 RestartSec=2
@@ -244,6 +246,170 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 "#
     ))
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
+#[cfg(target_os = "linux")]
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` is always safe to call.
+    unsafe { geteuid() }
+}
+
+#[cfg(target_os = "linux")]
+const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/sbxd.service";
+
+#[cfg(target_os = "linux")]
+const POLKIT_POLICY_PATH: &str = "/usr/share/polkit-1/actions/io.sbx.sbxd.policy";
+
+#[cfg(target_os = "linux")]
+pub(crate) fn install_service_direct(
+    sbxd_bin: &Path,
+    owner_uid: Option<u32>,
+    socket_path: &Path,
+) -> Result<ServiceInstallStatus, String> {
+    if current_euid() != 0 {
+        return Err("installing systemd service requires root privileges".to_owned());
+    }
+    let uid = owner_uid
+        .filter(|&u| u > 0)
+        .or_else(|| {
+            std::env::var("SUDO_UID")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&u| u > 0)
+        })
+        .or_else(|| {
+            std::env::var("PKEXEC_UID")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&u| u > 0)
+        })
+        .ok_or_else(|| "cannot determine non-root desktop owner UID; pass --owner-uid".to_owned())?;
+
+    let bin_str = sbxd_bin
+        .to_str()
+        .ok_or_else(|| "sbxd binary path is not valid UTF-8".to_owned())?;
+    let sock_str = socket_path
+        .to_str()
+        .ok_or_else(|| "socket path is not valid UTF-8".to_owned())?;
+
+    let unit = systemd_unit_template(bin_str, uid, sock_str).map_err(String::from)?;
+    std::fs::write(SYSTEMD_UNIT_PATH, unit)
+        .map_err(|e| format!("failed to write {SYSTEMD_UNIT_PATH}: {e}"))?;
+    if let Some(polkit_dir) = Path::new(POLKIT_POLICY_PATH).parent()
+        && polkit_dir.exists()
+    {
+        let _ = std::fs::write(POLKIT_POLICY_PATH, polkit_policy_template());
+    }
+
+    let sc = systemctl_bin();
+    let reload = Command::new(&sc)
+        .arg("daemon-reload")
+        .output()
+        .map_err(|e| format!("failed to run systemctl daemon-reload: {e}"))?;
+    if !reload.status.success() {
+        return Err(format!(
+            "systemctl daemon-reload failed: {}",
+            String::from_utf8_lossy(&reload.stderr).trim()
+        ));
+    }
+
+    let enable = Command::new(&sc)
+        .args(["enable", "--now", "sbxd.service"])
+        .output()
+        .map_err(|e| format!("failed to run systemctl enable --now sbxd.service: {e}"))?;
+    if !enable.status.success() {
+        return Err(format!(
+            "systemctl enable --now sbxd.service failed: {}",
+            String::from_utf8_lossy(&enable.stderr).trim()
+        ));
+    }
+
+    Ok(LinuxPlatformOps::default().get_service_install_status())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn uninstall_service_direct() -> Result<ServiceInstallStatus, String> {
+    if current_euid() != 0 {
+        return Err("uninstalling systemd service requires root privileges".to_owned());
+    }
+    let sc = systemctl_bin();
+    let _ = Command::new(&sc)
+        .args(["disable", "--now", "sbxd.service"])
+        .output();
+    if Path::new(SYSTEMD_UNIT_PATH).exists() {
+        std::fs::remove_file(SYSTEMD_UNIT_PATH)
+            .map_err(|e| format!("failed to remove {SYSTEMD_UNIT_PATH}: {e}"))?;
+    }
+    if Path::new(POLKIT_POLICY_PATH).exists() {
+        let _ = std::fs::remove_file(POLKIT_POLICY_PATH);
+    }
+    let _ = Command::new(&sc).arg("daemon-reload").output();
+    let _ = std::fs::remove_file("/run/sbxd/sbxd.sock");
+
+    Ok(LinuxPlatformOps::default().get_service_install_status())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn install_service_with_elevation(
+    sbxd_bin: &Path,
+    owner_uid: Option<u32>,
+    socket_path: &Path,
+) -> Result<ServiceInstallStatus, String> {
+    let uid = owner_uid.unwrap_or_else(current_euid);
+    if current_euid() == 0 {
+        return install_service_direct(sbxd_bin, Some(uid), socket_path);
+    }
+    let pkexec = super::resolve_system_bin(&["/usr/bin/pkexec", "/bin/pkexec"], "pkexec");
+    let out = Command::new(&pkexec)
+        .arg(sbxd_bin)
+        .args(["service", "install", "--owner-uid"])
+        .arg(uid.to_string())
+        .arg("--sbxd-bin")
+        .arg(sbxd_bin)
+        .arg("--socket")
+        .arg(socket_path)
+        .output()
+        .map_err(|e| format!("failed to invoke pkexec: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!(
+            "elevated service install failed ({}): {detail}",
+            out.status
+        ));
+    }
+    Ok(LinuxPlatformOps::default().get_service_install_status())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn uninstall_service_with_elevation(
+    sbxd_bin: &Path,
+) -> Result<ServiceInstallStatus, String> {
+    if current_euid() == 0 {
+        return uninstall_service_direct();
+    }
+    let pkexec = super::resolve_system_bin(&["/usr/bin/pkexec", "/bin/pkexec"], "pkexec");
+    let out = Command::new(&pkexec)
+        .arg(sbxd_bin)
+        .args(["service", "uninstall"])
+        .output()
+        .map_err(|e| format!("failed to invoke pkexec: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!(
+            "elevated service uninstall failed ({}): {detail}",
+            out.status
+        ));
+    }
+    Ok(LinuxPlatformOps::default().get_service_install_status())
 }
 
 /// Generates a PolicyKit policy template authorizing local active desktop users to control `sbxd.service`.

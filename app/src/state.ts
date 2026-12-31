@@ -114,6 +114,9 @@ export interface AppStore {
   reloadActiveProfile(profileId?: string): Promise<ActionResultJs | null>;
   stopActiveInstance(): Promise<ActionResultJs | null>;
   toggleSystemProxy(enabled: boolean): Promise<void>;
+  toggleTun(enabled: boolean): Promise<void>;
+  installElevatedService(): Promise<void>;
+  uninstallElevatedService(): Promise<void>;
   setClashMode(mode: string): Promise<void>;
   selectOutbound(groupTag: string, outboundTag: string): Promise<void>;
   urlTest(outboundTag: string): Promise<void>;
@@ -590,6 +593,39 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
         vpnEndpoints.set(mapped);
       }),
     );
+
+    stops.push(
+      client.on("source_refresh", (raw) => {
+        const ev = parseJson<{
+          sourceId?: string;
+          sourceName?: string;
+          status?: "updated" | "not_modified" | "error";
+          changed?: boolean;
+          reloaded?: boolean;
+          outboundsCount?: number;
+          endpointsCount?: number;
+          error?: string | null;
+        }>(raw, {});
+        refreshWorkspace();
+        const label = ev.sourceName || ev.sourceId || "Source";
+        if (ev.status === "updated" && ev.changed) {
+          if (ev.reloaded) {
+            void refreshDaemonMetadata();
+            showNotice(
+              `Auto-refreshed "${label}" (${ev.outboundsCount ?? 0} outbounds) and reloaded active Instance`,
+            );
+          } else if (ev.error) {
+            showError(`Auto-refreshed "${label}", but Instance reload failed: ${ev.error}`);
+          } else {
+            showNotice(
+              `Auto-refreshed "${label}": ${ev.outboundsCount ?? 0} outbounds, ${ev.endpointsCount ?? 0} endpoints`,
+            );
+          }
+        } else if (ev.status === "error" && ev.error) {
+          showError(`Auto-refresh failed for "${label}": ${ev.error}`);
+        }
+      }),
+    );
   }
 
   function showNotice(msg: string) {
@@ -977,6 +1013,89 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
     }
   }
 
+  async function toggleTun(enabled: boolean) {
+    const prevSettings = settings();
+    const nextSettings: AppSettings = {
+      ...prevSettings,
+      tun_override: enabled,
+    };
+    try {
+      client.saveSettings(JSON.stringify(nextSettings));
+      settings.set(nextSettings);
+    } catch (e) {
+      showError(`Failed to save TUN setting: ${String(e)}`);
+      return;
+    }
+
+    const curInst = instanceState();
+    const running = curInst.status === "running" || curInst.status === "reloading";
+    if (!running) {
+      showNotice(
+        enabled
+          ? "TUN mode enabled (will apply when Instance starts)"
+          : "TUN mode disabled (will apply when Instance starts)",
+      );
+      return;
+    }
+
+    const res = await reloadActiveProfile(curInst.profileId || undefined);
+    if (res && !res.ok) {
+      // Revert persisted tun_override if the live reload failed/rolled back so UI stays honest.
+      try {
+        client.saveSettings(JSON.stringify(prevSettings));
+        settings.set(prevSettings);
+      } catch {
+        // ignore rollback persistence error
+      }
+      if (enabled && daemonInfo()?.privilegeMode !== "system") {
+        showError(
+          `${res.message || "Failed to enable TUN"} — Install the Elevated Daemon in Tools → Settings to grant TUN privileges.`,
+        );
+      }
+    } else if (res?.ok) {
+      showNotice(enabled ? "TUN mode enabled" : "TUN mode disabled");
+    }
+  }
+
+  async function installElevatedService() {
+    beginBusy();
+    try {
+      const raw = await client.installElevatedService();
+      const parsed = parseJson<ServiceInstallStatus | null>(raw, null);
+      if (parsed) {
+        serviceStatus.set(parsed);
+      }
+      // Re-attach to privileged system daemon if it came online.
+      await bootstrapRuntime();
+      showNotice(
+        parsed?.running
+          ? "Elevated Daemon installed and running"
+          : "Elevated Daemon service installed",
+      );
+    } catch (e) {
+      showError(`Failed to install Elevated Daemon: ${String(e)}`);
+    } finally {
+      endBusy();
+    }
+  }
+
+  async function uninstallElevatedService() {
+    beginBusy();
+    try {
+      const raw = await client.uninstallElevatedService();
+      const parsed = parseJson<ServiceInstallStatus | null>(raw, null);
+      if (parsed) {
+        serviceStatus.set(parsed);
+      }
+      await bootstrapRuntime();
+      showNotice("Elevated Daemon uninstalled; switched back to user-mode Daemon");
+    } catch (e) {
+      showError(`Failed to uninstall Elevated Daemon: ${String(e)}`);
+    } finally {
+      endBusy();
+    }
+  }
+
   return {
     client,
     paths,
@@ -1014,6 +1133,9 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
     reloadActiveProfile,
     stopActiveInstance,
     toggleSystemProxy,
+    toggleTun,
+    installElevatedService,
+    uninstallElevatedService,
     async setClashMode(mode: string) {
       try {
         await client.setClashMode(mode);
@@ -1205,7 +1327,9 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
         const res = await client.fetchRemoteSource(sourceId);
         refreshWorkspace();
         showNotice(
-          `Refreshed "${sourceId}": ${res.outboundsCount} outbounds, ${res.endpointsCount} endpoints`,
+          res.notModified
+            ? `Source "${sourceId}" is up to date (HTTP 304 Not Modified)`
+            : `Refreshed "${sourceId}": ${res.outboundsCount} outbounds, ${res.endpointsCount} endpoints`,
         );
         return res;
       } finally {
@@ -1278,25 +1402,36 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
           const existingIds = new Set(sources().map((s) => s.source.id));
           const prefix = item.origin === "deeplink" ? "remote" : "clipboard";
           const sourceId = uniqueId(`${prefix}-${slugifyId(item.suggestedName)}`, existingIds);
+          const looksClash =
+            item.remoteFormat === "clash_yaml" || /\.ya?ml(\?|$)/i.test(remoteUrl);
           const looksJson =
             item.remoteFormat === "json" || /\.json(\?|$)/i.test(remoteUrl);
-          const source: SourceRecord = looksJson
+          const source: SourceRecord = looksClash
             ? {
                 id: sourceId,
                 name: item.suggestedName || sourceId,
                 enabled: true,
-                kind: "remote_json",
+                kind: "remote_clash_yaml",
                 url: remoteUrl,
                 update_interval_secs: 3600,
               }
-            : {
-                id: sourceId,
-                name: item.suggestedName || sourceId,
-                enabled: true,
-                kind: "remote_uri_list",
-                url: remoteUrl,
-                update_interval_secs: 3600,
-              };
+            : looksJson
+              ? {
+                  id: sourceId,
+                  name: item.suggestedName || sourceId,
+                  enabled: true,
+                  kind: "remote_json",
+                  url: remoteUrl,
+                  update_interval_secs: 3600,
+                }
+              : {
+                  id: sourceId,
+                  name: item.suggestedName || sourceId,
+                  enabled: true,
+                  kind: "remote_uri_list",
+                  url: remoteUrl,
+                  update_interval_secs: 3600,
+                };
           client.saveSource(JSON.stringify(source));
           refreshWorkspace();
           screen.set("sources");

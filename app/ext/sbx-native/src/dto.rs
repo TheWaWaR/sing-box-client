@@ -43,7 +43,7 @@ pub struct WorkspacePathsJs {
 pub struct ImportResultJs {
     /// Target Source identifier.
     pub source_id: String,
-    /// Detected source format (e.g. `sing-box-json`, `uri-list`, `base64-uri-list`).
+    /// Detected source format (e.g. `sing-box-json`, `clash-yaml`, `uri-list`, `not-modified`).
     pub format: String,
     /// Number of imported sing-box outbounds.
     pub outbounds_count: u32,
@@ -55,6 +55,10 @@ pub struct ImportResultJs {
     pub content_hash: String,
     /// Snapshot timestamp in Unix epoch milliseconds.
     pub fetched_at_unix_ms: i64,
+    /// True when the remote server responded with HTTP 304 Not Modified via `ETag`.
+    pub not_modified: bool,
+    /// Optional JSON-serialized `SubscriptionUserInfo` parsed from response headers.
+    pub subscription_info_json: Option<String>,
 }
 
 /// Result of compiling a Profile into a deterministic sing-box configuration.

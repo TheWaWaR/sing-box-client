@@ -357,6 +357,7 @@ export function ToolsScreen(props: { store: AppStore }) {
       close_to_tray: boolean;
       gui_autostart: boolean;
       daemon_autostart: boolean;
+      auto_reload_on_source_update: boolean;
     }>,
   ) {
     try {
@@ -1485,6 +1486,36 @@ export function ToolsScreen(props: { store: AppStore }) {
                     value={store.serviceStatus()?.detail || ""}
                   />
                 </If>
+                <View class="flex-row flex-wrap items-center gap-2 pt-1" style={{ minWidth: 0 }}>
+                  <ActionButton
+                    label={
+                      store.serviceStatus()?.installed
+                        ? "Reinstall Elevated Service"
+                        : "Install Elevated Service"
+                    }
+                    variant="primary"
+                    disabled={
+                      store.busy() ||
+                      !daemonAvailable() ||
+                      store.serviceStatus()?.supported === false
+                    }
+                    onPress={() => {
+                      void store.installElevatedService();
+                    }}
+                    testId="btn-install-elevated-service"
+                  />
+                  <If when={Boolean(store.serviceStatus()?.installed)}>
+                    <ActionButton
+                      label="Uninstall Elevated Service"
+                      variant="danger"
+                      disabled={store.busy() || !daemonAvailable()}
+                      onPress={() => {
+                        void store.uninstallElevatedService();
+                      }}
+                      testId="btn-uninstall-elevated-service"
+                    />
+                  </If>
+                </View>
               </View>
             </If>
           </SectionCard>
@@ -1511,6 +1542,15 @@ export function ToolsScreen(props: { store: AppStore }) {
                 checked={store.settings().daemon_autostart}
                 description="Keep the local sbxd Daemon started automatically"
                 onChange={(checked) => updateSetting({ daemon_autostart: checked })}
+              />
+              <FieldSwitch
+                label="Auto-Reload on Source Update"
+                checked={store.settings().auto_reload_on_source_update ?? true}
+                description="Automatically recompile and reload the running local Instance when a scheduled Source refresh receives updated nodes"
+                onChange={(checked) =>
+                  updateSetting({ auto_reload_on_source_update: checked })
+                }
+                testId="switch-auto-reload-source"
               />
             </View>
           </SectionCard>

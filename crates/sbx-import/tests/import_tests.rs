@@ -107,9 +107,10 @@ impl Importer for CustomDummyImporter {
 #[test]
 fn registry_supports_builtins_and_custom_importers() {
     let mut reg = ImporterRegistry::with_builtins();
-    assert_eq!(reg.importers().len(), 2);
+    assert_eq!(reg.importers().len(), 3);
     assert_eq!(reg.importers()[0].id(), "singbox-json");
-    assert_eq!(reg.importers()[1].id(), "uri-list");
+    assert_eq!(reg.importers()[1].id(), "clash-yaml");
+    assert_eq!(reg.importers()[2].id(), "uri-list");
 
     reg.register(Box::new(CustomDummyImporter));
     let res = reg.import_auto("CUSTOM:my-socks").unwrap();
@@ -1336,4 +1337,209 @@ wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@198.51.100.36:51820?publickey=
             serde_json::to_string_pretty(&config).unwrap()
         );
     }
+}
+
+#[test]
+fn clash_yaml_importer_translates_all_major_protocols_and_ignores_clash_rules() {
+    let yaml = r#"
+port: 7890
+mode: rule
+proxy-providers:
+  extra:
+    type: http
+    url: https://example.com/extra.yaml
+proxies:
+  - name: "HK SS"
+    type: ss
+    server: hk.example.com
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "secret"
+    udp: true
+    plugin: obfs
+    plugin-opts:
+      mode: tls
+      host: bing.com
+    tfo: true
+  - name: "US VLESS Reality"
+    type: vless
+    server: us.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    flow: xtls-rprx-vision
+    tls: true
+    servername: www.microsoft.com
+    client-fingerprint: firefox
+    reality-opts:
+      public-key: pubkey123
+      short-id: abcd
+  - name: "JP VMess WS"
+    type: vmess
+    server: jp.example.com
+    port: 443
+    uuid: 22222222-2222-2222-2222-222222222222
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: jp.example.com
+    network: ws
+    ws-opts:
+      path: /ws?ed=2048
+      headers:
+        Host: cdn.example.com
+  - name: "SG Trojan gRPC"
+    type: trojan
+    server: sg.example.com
+    port: 443
+    password: trojan-password
+    sni: sg.example.com
+    skip-cert-verify: true
+    network: grpc
+    grpc-opts:
+      grpc-service-name: tun-grpc
+  - name: "DE Hy2"
+    type: hysteria2
+    server: de.example.com
+    port: 443
+    ports: 20000-20010,30000
+    password: hy2-password
+    up: 50 Mbps
+    down: 200 Mbps
+    obfs: salamander
+    obfs-password: obfs-pw
+    sni: de.example.com
+  - name: "UK TUIC"
+    type: tuic
+    server: uk.example.com
+    port: 8443
+    uuid: 33333333-3333-3333-3333-333333333333
+    password: tuic-password
+    congestion-controller: bbr
+    udp-relay-mode: native
+    reduce-rtt: true
+    heartbeat-interval: 10000
+    sni: uk.example.com
+    alpn:
+      - h3
+  - name: "NL AnyTLS"
+    type: anytls
+    server: nl.example.com
+    port: 443
+    password: anytls-password
+    sni: nl.example.com
+    idle-session-check-interval: 30
+    idle-session-timeout: 60
+    min-idle-session: 2
+  - name: "WG Peer"
+    type: wireguard
+    server: wg.example.com
+    port: 51820
+    ip: 10.66.0.2
+    ipv6: fd66::2
+    private-key: privkey
+    public-key: pubkey
+    pre-shared-key: psk123
+    reserved: [1, 2, 3]
+    mtu: 1280
+  - name: "Legacy SSR"
+    type: ssr
+    server: legacy.example.com
+    port: 1234
+  - name: "HK SS"
+    type: socks5
+    server: socks.example.com
+    port: 1080
+    username: u1
+    password: p1
+rules:
+  - MATCH,DIRECT
+"#;
+
+    let nodes = sbx_import::import_auto(yaml).expect("import clash yaml via import_auto");
+    // 8 outbounds (ss, vless, vmess, trojan, hy2, tuic, anytls, socks5), 1 wireguard endpoint, 1 skipped ssr
+    assert_eq!(nodes.outbounds.len(), 8);
+    assert_eq!(nodes.endpoints.len(), 1);
+    assert!(
+        nodes
+            .warnings
+            .iter()
+            .any(|w| w.contains("proxy-providers")),
+        "expected warning for ignored proxy-providers: {:?}",
+        nodes.warnings
+    );
+    assert!(
+        nodes.warnings.iter().any(|w| w.contains("ssr")),
+        "expected warning for unsupported ssr: {:?}",
+        nodes.warnings
+    );
+    assert!(
+        nodes.warnings.iter().any(|w| w.contains("HK SS-2")),
+        "expected duplicate tag rename warning: {:?}",
+        nodes.warnings
+    );
+
+    assert_eq!(nodes.outbounds[0]["type"], "shadowsocks");
+    assert_eq!(nodes.outbounds[0]["plugin"], "obfs-local");
+    assert_eq!(nodes.outbounds[0]["plugin_opts"], "obfs=tls;obfs-host=bing.com");
+    assert_eq!(nodes.outbounds[0]["tcp_fast_open"], true);
+
+    assert_eq!(nodes.outbounds[1]["type"], "vless");
+    assert_eq!(nodes.outbounds[1]["tls"]["reality"]["enabled"], true);
+    assert_eq!(nodes.outbounds[1]["tls"]["reality"]["public_key"], "pubkey123");
+    assert_eq!(nodes.outbounds[1]["tls"]["utls"]["fingerprint"], "firefox");
+
+    assert_eq!(nodes.outbounds[2]["type"], "vmess");
+    assert_eq!(nodes.outbounds[2]["transport"]["type"], "ws");
+    assert_eq!(nodes.outbounds[2]["transport"]["path"], "/ws");
+    assert_eq!(nodes.outbounds[2]["transport"]["max_early_data"], 2048);
+
+    assert_eq!(nodes.outbounds[3]["type"], "trojan");
+    assert_eq!(nodes.outbounds[3]["transport"]["type"], "grpc");
+    assert_eq!(nodes.outbounds[3]["transport"]["service_name"], "tun-grpc");
+    assert_eq!(nodes.outbounds[3]["tls"]["insecure"], true);
+
+    assert_eq!(nodes.outbounds[4]["type"], "hysteria2");
+    assert_eq!(nodes.outbounds[4]["server_ports"], json!(["20000:20010", "30000:30000"]));
+    assert_eq!(nodes.outbounds[4]["up_mbps"], 50);
+    assert_eq!(nodes.outbounds[4]["down_mbps"], 200);
+    assert_eq!(nodes.outbounds[4]["obfs"]["type"], "salamander");
+
+    assert_eq!(nodes.outbounds[5]["type"], "tuic");
+    assert_eq!(nodes.outbounds[5]["congestion_control"], "bbr");
+    assert_eq!(nodes.outbounds[5]["zero_rtt_handshake"], true);
+    assert_eq!(nodes.outbounds[5]["heartbeat"], "10s");
+
+    assert_eq!(nodes.outbounds[6]["type"], "anytls");
+    assert_eq!(nodes.outbounds[6]["idle_session_check_interval"], "30s");
+    assert_eq!(nodes.outbounds[6]["min_idle_session"], 2);
+
+    assert_eq!(nodes.outbounds[7]["type"], "socks");
+    assert_eq!(nodes.outbounds[7]["tag"], "HK SS-2");
+
+    assert_eq!(nodes.endpoints[0]["type"], "wireguard");
+    assert_eq!(nodes.endpoints[0]["address"], json!(["10.66.0.2/32", "fd66::2/128"]));
+    assert_eq!(nodes.endpoints[0]["peers"][0]["public_key"], "pubkey");
+    assert_eq!(nodes.endpoints[0]["peers"][0]["reserved"], json!([1, 2, 3]));
+}
+
+#[test]
+fn parse_subscription_userinfo_parses_standard_and_partial_headers() {
+    let parsed = sbx_import::parse_subscription_userinfo(
+        "upload=1048576; download=2097152; total=10737418240; expire=1798761600",
+    )
+    .expect("valid header");
+    assert_eq!(parsed.upload_bytes, Some(1_048_576));
+    assert_eq!(parsed.download_bytes, Some(2_097_152));
+    assert_eq!(parsed.total_bytes, Some(10_737_418_240));
+    assert_eq!(parsed.expire_unix_secs, Some(1_798_761_600));
+
+    // Expire=0 (never expires) should yield None for expire_unix_secs.
+    let partial = sbx_import::parse_subscription_userinfo("DOWNLOAD=500; total=1000; expire=0")
+        .expect("partial header");
+    assert_eq!(partial.upload_bytes, None);
+    assert_eq!(partial.download_bytes, Some(500));
+    assert_eq!(partial.total_bytes, Some(1000));
+    assert_eq!(partial.expire_unix_secs, None);
+
+    assert_eq!(sbx_import::parse_subscription_userinfo("garbage"), None);
 }

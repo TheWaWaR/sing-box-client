@@ -1309,6 +1309,167 @@ fn reg_query_value(reg_key: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Builds a validated Windows SCM `binPath=` string for running `sbxd` as a privileged service.
+pub fn windows_service_binpath(
+    sbxd_path: &str,
+    state_dir: &str,
+    socket_path: &str,
+) -> Result<String, super::PlatformError> {
+    super::validate_template_path("sbxd_path", sbxd_path)?;
+    super::validate_template_path("state_dir", state_dir)?;
+    super::validate_template_path("socket_path", socket_path)?;
+    if sbxd_path.contains('"') || state_dir.contains('"') || socket_path.contains('"') {
+        return Err(super::PlatformError::InvalidTemplatePath {
+            field: "service_path",
+            reason: "must not contain double quotes",
+        });
+    }
+    Ok(format!(
+        "\"{sbxd_path}\" run --privileged --state-dir \"{state_dir}\" --socket \"{socket_path}\""
+    ))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn install_service_direct(
+    sbxd_bin: &Path,
+    socket_path: &Path,
+) -> Result<ServiceInstallStatus, String> {
+    let bin_str = sbxd_bin
+        .to_str()
+        .ok_or_else(|| "sbxd binary path is not valid UTF-8".to_owned())?;
+    let sock_str = socket_path
+        .to_str()
+        .ok_or_else(|| "socket path is not valid UTF-8".to_owned())?;
+    let state_dir = crate::default_privileged_state_dir();
+    let state_str = state_dir
+        .to_str()
+        .ok_or_else(|| "privileged state dir is not valid UTF-8".to_owned())?;
+    let binpath = windows_service_binpath(bin_str, state_str, sock_str).map_err(String::from)?;
+
+    let sc = sc_bin();
+    let _ = Command::new(&sc).args(["stop", "sbxd"]).output();
+    let _ = Command::new(&sc).args(["delete", "sbxd"]).output();
+
+    let create = Command::new(&sc)
+        .args([
+            "create",
+            "sbxd",
+            &format!("binPath= {binpath}"),
+            "start= auto",
+            "DisplayName= sbx sing-box local daemon",
+        ])
+        .output()
+        .map_err(|e| format!("failed to run sc create: {e}"))?;
+    if !create.status.success() {
+        return Err(format!(
+            "sc create sbxd failed: {}",
+            String::from_utf8_lossy(&create.stdout).trim()
+        ));
+    }
+    let start = Command::new(&sc)
+        .args(["start", "sbxd"])
+        .output()
+        .map_err(|e| format!("failed to run sc start: {e}"))?;
+    if !start.status.success() {
+        return Err(format!(
+            "sc start sbxd failed: {}",
+            String::from_utf8_lossy(&start.stdout).trim()
+        ));
+    }
+    Ok(WindowsPlatformOps::new(false).get_service_install_status())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn uninstall_service_direct() -> Result<ServiceInstallStatus, String> {
+    let sc = sc_bin();
+    let _ = Command::new(&sc).args(["stop", "sbxd"]).output();
+    let del = Command::new(&sc)
+        .args(["delete", "sbxd"])
+        .output()
+        .map_err(|e| format!("failed to run sc delete: {e}"))?;
+    if !del.status.success() {
+        let out = String::from_utf8_lossy(&del.stdout).trim().to_owned();
+        if !out.contains("1060") {
+            return Err(format!("sc delete sbxd failed: {out}"));
+        }
+    }
+    Ok(WindowsPlatformOps::new(false).get_service_install_status())
+}
+
+#[cfg(target_os = "windows")]
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn install_service_with_elevation(
+    sbxd_bin: &Path,
+    socket_path: &Path,
+) -> Result<ServiceInstallStatus, String> {
+    let bin_str = sbxd_bin
+        .to_str()
+        .ok_or_else(|| "sbxd binary path is not valid UTF-8".to_owned())?;
+    let sock_str = socket_path
+        .to_str()
+        .ok_or_else(|| "socket path is not valid UTF-8".to_owned())?;
+    super::validate_template_path("sbxd_path", bin_str).map_err(String::from)?;
+    super::validate_template_path("socket_path", sock_str).map_err(String::from)?;
+
+    let ps = super::resolve_system_bin(
+        &[r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"],
+        "powershell.exe",
+    );
+    let script = format!(
+        "$p = Start-Process -FilePath {} -ArgumentList @('service','install','--sbxd-bin',{},'--socket',{}) -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+        ps_single_quote(bin_str),
+        ps_single_quote(bin_str),
+        ps_single_quote(sock_str),
+    );
+    let out = Command::new(&ps)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map_err(|e| format!("failed to invoke PowerShell UAC elevation: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "elevated service install failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(WindowsPlatformOps::new(false).get_service_install_status())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn uninstall_service_with_elevation(
+    sbxd_bin: &Path,
+) -> Result<ServiceInstallStatus, String> {
+    let bin_str = sbxd_bin
+        .to_str()
+        .ok_or_else(|| "sbxd binary path is not valid UTF-8".to_owned())?;
+    super::validate_template_path("sbxd_path", bin_str).map_err(String::from)?;
+
+    let ps = super::resolve_system_bin(
+        &[r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"],
+        "powershell.exe",
+    );
+    let script = format!(
+        "$p = Start-Process -FilePath {} -ArgumentList @('service','uninstall') -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+        ps_single_quote(bin_str),
+    );
+    let out = Command::new(&ps)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map_err(|e| format!("failed to invoke PowerShell UAC elevation: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "elevated service uninstall failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(WindowsPlatformOps::new(false).get_service_install_status())
+}
+
 impl PlatformOps for WindowsPlatformOps {
     fn record_peer_sid(&self, sid: &str) {
         #[cfg(any(target_os = "windows", test))]

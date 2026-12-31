@@ -50,6 +50,12 @@ pub struct CompileOptions {
     pub managed_api_port: u16,
     pub managed_api_secret: String,
     pub disabled_sources: BTreeSet<EntityId>,
+    /// Optional runtime TUN override (`None` = follow profile Ingress, `Some(true)` = ensure a
+    /// TUN inbound is present, `Some(false)` = strip TUN inbounds).
+    pub tun_override: Option<bool>,
+    /// Optional custom TUN inbound JSON object (e.g. from workspace `ingress/tun-default`) used
+    /// when `tun_override == Some(true)` and the profile has no TUN inbound of its own.
+    pub default_tun_inbound: Option<Value>,
 }
 
 impl Default for CompileOptions {
@@ -61,6 +67,8 @@ impl Default for CompileOptions {
             managed_api_port: 0,
             managed_api_secret: String::new(),
             disabled_sources: BTreeSet::new(),
+            tun_override: None,
+            default_tun_inbound: None,
         }
     }
 }
@@ -113,6 +121,16 @@ pub fn compile_profile(input: &CompileInput<'_>) -> Result<CompiledConfig, Compi
             &mut system_proxy_intent,
         )?,
     };
+
+    if let Some(tun_enabled) = input.options.tun_override {
+        apply_tun_override(
+            &mut doc,
+            &input.profile.id,
+            tun_enabled,
+            input.options.default_tun_inbound.as_ref(),
+            &mut source_map,
+        );
+    }
 
     if input.options.inject_managed_api {
         inject_managed_api(&mut doc, &input.options, &mut source_map);
@@ -2721,6 +2739,125 @@ fn reject_host_execution_recursive(value: &Value, pointer: &str) -> Result<(), C
     }
 }
 
+fn apply_tun_override(
+    doc: &mut Value,
+    profile_id: &EntityId,
+    tun_enabled: bool,
+    default_tun_inbound: Option<&Value>,
+    source_map: &mut SourceMap,
+) {
+    let Some(root) = doc.as_object_mut() else {
+        return;
+    };
+
+    if tun_enabled {
+        if detect_has_tun(&Value::Object(root.clone())) {
+            return;
+        }
+        let inbounds_val = root
+            .entry("inbounds".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Some(inbounds) = inbounds_val.as_array_mut() else {
+            return;
+        };
+
+        let existing_tags: BTreeSet<String> = inbounds
+            .iter()
+            .filter_map(|ib| ib.get("tag").and_then(Value::as_str).map(ToOwned::to_owned))
+            .collect();
+
+        let mut tun_inbound = default_tun_inbound
+            .and_then(|v| {
+                v.as_object()
+                    .filter(|o| o.get("type").and_then(Value::as_str) == Some("tun"))
+                    .map(|o| Value::Object(o.clone()))
+            })
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "address": ["172.19.0.1/30"],
+                    "auto_route": true,
+                    "strict_route": true
+                })
+            });
+
+        if let Some(obj) = tun_inbound.as_object_mut() {
+            let base_tag = obj
+                .get("tag")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("tun-in")
+                .to_owned();
+            let final_tag = if !existing_tags.contains(&base_tag) {
+                base_tag
+            } else {
+                let mut candidate = "sbx-tun-in".to_owned();
+                let mut idx = 2usize;
+                while existing_tags.contains(&candidate) {
+                    candidate = format!("sbx-tun-in-{idx}");
+                    idx += 1;
+                }
+                candidate
+            };
+            obj.insert("tag".to_owned(), Value::String(final_tag.clone()));
+            let new_idx = inbounds.len();
+            inbounds.push(tun_inbound);
+            let ptr = format!("/inbounds/{new_idx}");
+            source_map.record(
+                ptr.clone(),
+                SourceOrigin {
+                    kind: OriginKind::Profile,
+                    id: profile_id.as_str().to_owned(),
+                    detail: Some("tun-override".to_owned()),
+                },
+            );
+            source_map.record_tag(final_tag, ptr);
+        }
+    } else {
+        let Some(inbounds) = root.get_mut("inbounds").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let mut kept_indices = Vec::with_capacity(inbounds.len());
+        let mut new_inbounds = Vec::with_capacity(inbounds.len());
+        for (old_idx, ib) in inbounds.drain(..).enumerate() {
+            let is_tun = ib
+                .as_object()
+                .and_then(|o| o.get("type"))
+                .and_then(Value::as_str)
+                == Some("tun");
+            if !is_tun {
+                kept_indices.push(old_idx);
+                new_inbounds.push(ib);
+            }
+        }
+        *inbounds = new_inbounds;
+
+        // Remap `/inbounds/<old_idx>...` pointers in source_map so attribution remains exact.
+        let mut old_to_new: HashMap<usize, usize> = HashMap::new();
+        for (new_idx, old_idx) in kept_indices.into_iter().enumerate() {
+            old_to_new.insert(old_idx, new_idx);
+        }
+        let mut updated_entries = BTreeMap::new();
+        for (ptr, origin) in std::mem::take(&mut source_map.entries) {
+            if let Some(rest) = ptr.strip_prefix("/inbounds/") {
+                let (idx_part, suffix) = match rest.find('/') {
+                    Some(pos) => (&rest[..pos], &rest[pos..]),
+                    None => (rest, ""),
+                };
+                if let Ok(old_idx) = idx_part.parse::<usize>() {
+                    if let Some(&new_idx) = old_to_new.get(&old_idx) {
+                        updated_entries.insert(format!("/inbounds/{new_idx}{suffix}"), origin);
+                    }
+                    continue;
+                }
+            }
+            updated_entries.insert(ptr, origin);
+        }
+        source_map.entries = updated_entries;
+    }
+}
+
 fn detect_has_tun(doc: &Value) -> bool {
     doc.get("inbounds")
         .and_then(Value::as_array)
@@ -2744,7 +2881,7 @@ mod tests {
     use super::*;
     use crate::model::{
         DnsModule, GroupKind, GroupSpec, GroupsModule, InfraModule, IngressModule, Module,
-        ModulePayload, ModuleRef, NodeFilter, PatchModule, Profile, ProfileMode,
+        ModuleKind, ModulePayload, ModuleRef, NodeFilter, PatchModule, Profile, ProfileMode,
         RoutingModule, SourceSnapshot, SystemProxyIntent,
     };
 
@@ -2786,6 +2923,7 @@ mod tests {
                 endpoints: vec![],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
         snapshots.insert(
@@ -2797,6 +2935,7 @@ mod tests {
                 endpoints: vec![],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
 
@@ -2878,6 +3017,7 @@ mod tests {
                 })],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
 
@@ -3038,6 +3178,7 @@ mod tests {
                 endpoints: vec![],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
         snapshots.insert(
@@ -3049,6 +3190,7 @@ mod tests {
                 endpoints: vec![],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
 
@@ -3498,6 +3640,7 @@ mod tests {
                 endpoints: vec![],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
         snapshots.insert(
@@ -3509,6 +3652,7 @@ mod tests {
                 endpoints: vec![],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
 
@@ -3781,6 +3925,7 @@ mod tests {
                 })],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
 
@@ -4095,6 +4240,7 @@ mod tests {
                 endpoints: vec![],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
         snapshots.insert(
@@ -4112,6 +4258,7 @@ mod tests {
                 endpoints: vec![],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
 
@@ -4708,6 +4855,7 @@ mod tests {
                 endpoints: vec![],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
         // Notice `disabled_src` has NO entry in `snapshots`!
@@ -4815,6 +4963,7 @@ mod tests {
                 })],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
         snapshots.insert(
@@ -4835,6 +4984,7 @@ mod tests {
                 endpoints: vec![],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
 
@@ -5059,6 +5209,7 @@ mod tests {
                 })],
                 etag: None,
                 content_hash: String::new(),
+                subscription_info: None,
             },
         );
 
@@ -5236,6 +5387,126 @@ mod tests {
                 .unwrap()
                 .id,
             "mod-infra"
+        );
+    }
+
+    #[test]
+    fn tun_override_injects_and_strips_tun_inbound_cleanly() {
+        let mut modules = BTreeMap::new();
+        modules.insert(
+            ModuleRef {
+                kind: ModuleKind::Ingress,
+                id: id("mixed"),
+            },
+            Module {
+                id: id("mixed"),
+                name: "Mixed".to_owned(),
+                notes: None,
+                payload: ModulePayload::Ingress(IngressModule {
+                    inbounds: vec![json!({
+                        "type": "mixed",
+                        "tag": "mixed-in",
+                        "listen": "127.0.0.1",
+                        "listen_port": 7890
+                    })],
+                    system_proxy: None,
+                }),
+            },
+        );
+        let profile = Profile {
+            id: id("p1"),
+            name: "P1".to_owned(),
+            notes: None,
+            mode: ProfileMode::Composed {
+                sources: vec![],
+                modules: vec![ModuleRef {
+                    kind: ModuleKind::Ingress,
+                    id: id("mixed"),
+                }],
+                inline_patch: None,
+            },
+        };
+        let snapshots = BTreeMap::new();
+
+        // Force TUN on without custom default_tun_inbound.
+        let compiled_on = compile_profile(&CompileInput {
+            profile: &profile,
+            modules: &modules,
+            snapshots: &snapshots,
+            options: CompileOptions {
+                tun_override: Some(true),
+                ..Default::default()
+            },
+        })
+        .expect("compile with tun_override=Some(true)");
+        assert!(compiled_on.has_tun);
+        let inbounds = compiled_on.json["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds.len(), 2);
+        assert_eq!(inbounds[1]["type"], "tun");
+        assert_eq!(inbounds[1]["tag"], "tun-in");
+
+        // Force TUN off on a profile that already has a TUN inbound.
+        let mut modules_with_tun = modules.clone();
+        modules_with_tun.insert(
+            ModuleRef {
+                kind: ModuleKind::Ingress,
+                id: id("tun"),
+            },
+            Module {
+                id: id("tun"),
+                name: "TUN".to_owned(),
+                notes: None,
+                payload: ModulePayload::Ingress(IngressModule {
+                    inbounds: vec![json!({
+                        "type": "tun",
+                        "tag": "tun-in",
+                        "address": ["172.19.0.1/30"],
+                        "auto_route": true
+                    })],
+                    system_proxy: None,
+                }),
+            },
+        );
+        let profile_with_tun = Profile {
+            id: id("p2"),
+            name: "P2".to_owned(),
+            notes: None,
+            mode: ProfileMode::Composed {
+                sources: vec![],
+                modules: vec![
+                    ModuleRef {
+                        kind: ModuleKind::Ingress,
+                        id: id("tun"),
+                    },
+                    ModuleRef {
+                        kind: ModuleKind::Ingress,
+                        id: id("mixed"),
+                    },
+                ],
+                inline_patch: None,
+            },
+        };
+        let compiled_off = compile_profile(&CompileInput {
+            profile: &profile_with_tun,
+            modules: &modules_with_tun,
+            snapshots: &snapshots,
+            options: CompileOptions {
+                tun_override: Some(false),
+                ..Default::default()
+            },
+        })
+        .expect("compile with tun_override=Some(false)");
+        assert!(!compiled_off.has_tun);
+        let inbounds_off = compiled_off.json["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds_off.len(), 1);
+        assert_eq!(inbounds_off[0]["tag"], "mixed-in");
+        assert_eq!(
+            compiled_off
+                .source_map
+                .lookup("/inbounds/0")
+                .map(|o| o.id.as_str()),
+            Some("mixed"),
+            "source_map pointers must shift cleanly after stripping TUN inbound"
         );
     }
 }

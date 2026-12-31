@@ -73,6 +73,166 @@ pub fn launchd_plist_template(
     ))
 }
 
+#[cfg(target_os = "macos")]
+const LAUNCHD_PLIST_PATH: &str = "/Library/LaunchDaemons/io.sbx.sbxd.plist";
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
+#[cfg(target_os = "macos")]
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` is always safe to call.
+    unsafe { geteuid() }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn install_service_direct(
+    sbxd_bin: &std::path::Path,
+    owner_uid: Option<u32>,
+    socket_path: &std::path::Path,
+) -> Result<ServiceInstallStatus, String> {
+    if current_euid() != 0 {
+        return Err("installing LaunchDaemon requires administrator privileges".to_owned());
+    }
+    let uid = owner_uid
+        .filter(|&u| u > 0)
+        .or_else(|| {
+            std::env::var("SUDO_UID")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&u| u > 0)
+        })
+        .ok_or_else(|| "cannot determine non-root desktop owner UID; pass --owner-uid".to_owned())?;
+
+    let bin_str = sbxd_bin
+        .to_str()
+        .ok_or_else(|| "sbxd binary path is not valid UTF-8".to_owned())?;
+    let sock_str = socket_path
+        .to_str()
+        .ok_or_else(|| "socket path is not valid UTF-8".to_owned())?;
+
+    let plist = launchd_plist_template(bin_str, uid, sock_str).map_err(String::from)?;
+    std::fs::write(LAUNCHD_PLIST_PATH, plist)
+        .map_err(|e| format!("failed to write {LAUNCHD_PLIST_PATH}: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            LAUNCHD_PLIST_PATH,
+            std::fs::Permissions::from_mode(0o644),
+        );
+    }
+
+    let lc = launchctl_bin();
+    let _ = Command::new(&lc)
+        .args(["bootout", "system", LAUNCHD_PLIST_PATH])
+        .output();
+    let bootstrap = Command::new(&lc)
+        .args(["bootstrap", "system", LAUNCHD_PLIST_PATH])
+        .output()
+        .map_err(|e| format!("failed to run launchctl bootstrap: {e}"))?;
+    if !bootstrap.status.success() {
+        return Err(format!(
+            "launchctl bootstrap failed: {}",
+            String::from_utf8_lossy(&bootstrap.stderr).trim()
+        ));
+    }
+    let _ = Command::new(&lc)
+        .args(["kickstart", "-k", "system/io.sbx.sbxd"])
+        .output();
+
+    Ok(MacOsPlatformOps.get_service_install_status())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn uninstall_service_direct() -> Result<ServiceInstallStatus, String> {
+    if current_euid() != 0 {
+        return Err("uninstalling LaunchDaemon requires administrator privileges".to_owned());
+    }
+    let lc = launchctl_bin();
+    let _ = Command::new(&lc)
+        .args(["bootout", "system", LAUNCHD_PLIST_PATH])
+        .output();
+    if std::path::Path::new(LAUNCHD_PLIST_PATH).exists() {
+        std::fs::remove_file(LAUNCHD_PLIST_PATH)
+            .map_err(|e| format!("failed to remove {LAUNCHD_PLIST_PATH}: {e}"))?;
+    }
+    let _ = std::fs::remove_file("/var/run/sbxd.sock");
+    Ok(MacOsPlatformOps.get_service_install_status())
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_admin_shell_command(shell_cmd: &str) -> Result<(), String> {
+    let escaped_for_applescript = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "do shell script \"{escaped_for_applescript}\" with administrator privileges"
+    );
+    let osascript = super::resolve_system_bin(&["/usr/bin/osascript"], "osascript");
+    let out = Command::new(&osascript)
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| format!("failed to invoke osascript: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("administrator authorization failed ({})", out.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn install_service_with_elevation(
+    sbxd_bin: &std::path::Path,
+    owner_uid: Option<u32>,
+    socket_path: &std::path::Path,
+) -> Result<ServiceInstallStatus, String> {
+    let uid = owner_uid.unwrap_or_else(current_euid);
+    if current_euid() == 0 {
+        return install_service_direct(sbxd_bin, Some(uid), socket_path);
+    }
+    let bin_str = sbxd_bin
+        .to_str()
+        .ok_or_else(|| "sbxd binary path is not valid UTF-8".to_owned())?;
+    let sock_str = socket_path
+        .to_str()
+        .ok_or_else(|| "socket path is not valid UTF-8".to_owned())?;
+    validate_template_path("sbxd_path", bin_str).map_err(String::from)?;
+    validate_template_path("socket_path", sock_str).map_err(String::from)?;
+
+    let cmd = format!(
+        "{} service install --owner-uid {} --sbxd-bin {} --socket {}",
+        super::posix_shell_quote(bin_str),
+        uid,
+        super::posix_shell_quote(bin_str),
+        super::posix_shell_quote(sock_str),
+    );
+    run_macos_admin_shell_command(&cmd)?;
+    Ok(MacOsPlatformOps.get_service_install_status())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn uninstall_service_with_elevation(
+    sbxd_bin: &std::path::Path,
+) -> Result<ServiceInstallStatus, String> {
+    if current_euid() == 0 {
+        return uninstall_service_direct();
+    }
+    let bin_str = sbxd_bin
+        .to_str()
+        .ok_or_else(|| "sbxd binary path is not valid UTF-8".to_owned())?;
+    validate_template_path("sbxd_path", bin_str).map_err(String::from)?;
+
+    let cmd = format!("{} service uninstall", super::posix_shell_quote(bin_str));
+    run_macos_admin_shell_command(&cmd)?;
+    Ok(MacOsPlatformOps.get_service_install_status())
+}
+
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_networksetup_proxy_output(out: &str) -> (bool, String, u32) {
     let mut enabled = false;

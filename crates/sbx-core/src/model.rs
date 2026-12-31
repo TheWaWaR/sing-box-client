@@ -94,13 +94,81 @@ pub enum SourceKind {
         http_client: Option<String>,
         #[serde(default)]
         update_interval_secs: Option<u64>,
+        #[serde(default)]
+        use_proxy: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
     },
     RemoteUriList {
         url: String,
         #[serde(default)]
         update_interval_secs: Option<u64>,
+        #[serde(default)]
+        use_proxy: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
+    },
+    RemoteClashYaml {
+        url: String,
+        #[serde(default)]
+        update_interval_secs: Option<u64>,
+        #[serde(default)]
+        use_proxy: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
     },
     Manual,
+}
+
+impl SourceKind {
+    pub fn is_remote(&self) -> bool {
+        !matches!(self, SourceKind::Manual)
+    }
+
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            SourceKind::RemoteJson { url, .. }
+            | SourceKind::RemoteUriList { url, .. }
+            | SourceKind::RemoteClashYaml { url, .. } => Some(url.as_str()),
+            SourceKind::Manual => None,
+        }
+    }
+
+    pub fn update_interval_secs(&self) -> Option<u64> {
+        match self {
+            SourceKind::RemoteJson {
+                update_interval_secs,
+                ..
+            }
+            | SourceKind::RemoteUriList {
+                update_interval_secs,
+                ..
+            }
+            | SourceKind::RemoteClashYaml {
+                update_interval_secs,
+                ..
+            } => *update_interval_secs,
+            SourceKind::Manual => None,
+        }
+    }
+
+    pub fn use_proxy(&self) -> bool {
+        match self {
+            SourceKind::RemoteJson { use_proxy, .. }
+            | SourceKind::RemoteUriList { use_proxy, .. }
+            | SourceKind::RemoteClashYaml { use_proxy, .. } => *use_proxy,
+            SourceKind::Manual => false,
+        }
+    }
+
+    pub fn user_agent(&self) -> Option<&str> {
+        match self {
+            SourceKind::RemoteJson { user_agent, .. }
+            | SourceKind::RemoteUriList { user_agent, .. }
+            | SourceKind::RemoteClashYaml { user_agent, .. } => user_agent.as_deref(),
+            SourceKind::Manual => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +181,35 @@ pub struct Source {
     pub enabled: bool,
     #[serde(default)]
     pub notes: Option<String>,
+}
+
+/// Optional traffic quota and expiration metadata parsed from `Subscription-Userinfo`
+/// and `Profile-Update-Interval` / `Profile-Web-Page-Url` HTTP headers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionUserInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_unix_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_update_interval_hours: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_web_page_url: Option<String>,
+}
+
+impl SubscriptionUserInfo {
+    pub fn is_empty(&self) -> bool {
+        self.upload_bytes.is_none()
+            && self.download_bytes.is_none()
+            && self.total_bytes.is_none()
+            && self.expire_unix_secs.is_none()
+            && self.profile_update_interval_hours.is_none()
+            && self.profile_web_page_url.is_none()
+    }
 }
 
 /// Cached, independently refreshable outbounds and endpoints emitted by a Source.
@@ -128,6 +225,8 @@ pub struct SourceSnapshot {
     pub etag: Option<String>,
     #[serde(default)]
     pub content_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_info: Option<SubscriptionUserInfo>,
 }
 
 // ---------------------------------------------------------------------------
@@ -579,6 +678,14 @@ pub struct AppSettings {
     pub gui_autostart: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    /// Optional runtime TUN override (`None` = follow profile Ingress, `Some(true)` = force TUN
+    /// inbound present, `Some(false)` = strip TUN inbounds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_override: Option<bool>,
+    /// Automatically recompile and reload the running local Instance when a background Source
+    /// refresh detects updated content.
+    #[serde(default = "default_true")]
+    pub auto_reload_on_source_update: bool,
 }
 
 impl Default for AppSettings {
@@ -596,6 +703,8 @@ impl Default for AppSettings {
             daemon_autostart: false,
             gui_autostart: false,
             close_to_tray: true,
+            tun_override: None,
+            auto_reload_on_source_update: true,
         }
     }
 }

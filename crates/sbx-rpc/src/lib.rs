@@ -102,6 +102,26 @@ pub fn default_socket_path() -> PathBuf {
     }
 }
 
+/// Default platform socket / named pipe path for the privileged system-service `sbxd` (TUN mode).
+pub fn default_privileged_socket_path() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from("/run/sbxd/sbxd.sock")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/var/run/sbxd.sock")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        PathBuf::from(r"\\.\pipe\sbxd-system")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        PathBuf::from("/var/run/sbxd.sock")
+    }
+}
+
 /// Returns `true` when `host` is one of the allowed loopback hosts (`127.0.0.1`, `::1`, `[::1]`, `localhost`).
 pub fn is_loopback_remote_host(host: &str) -> bool {
     let stripped = host
