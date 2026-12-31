@@ -1,26 +1,120 @@
-import { computed, List, signal, Text, View, windowSize } from "nsh";
+import { computed, List, signal, type Signal, Text, View, windowSize } from "nsh";
 import {
   ActionButton,
+  ChipButton,
   FieldInput,
   isTerminal,
   SectionCard,
   StatusBadge,
+  type StatusTone,
 } from "../components/Primitives";
 import type { AppStore } from "../state";
 import { splitNamespacedTag, type LiveGroup, type LiveGroupItem } from "../types";
 
-function delayTone(delayMs: number): "ok" | "warn" | "error" | "muted" {
+export type GroupSortMode = "default" | "delay";
+
+interface GroupsViewSession {
+  query: Signal<string>;
+  sortMode: Signal<GroupSortMode>;
+  expandOverrides: Signal<Record<string, boolean>>;
+}
+
+const groupsViewSessions = new WeakMap<AppStore, GroupsViewSession>();
+
+function getGroupsViewSession(store: AppStore): GroupsViewSession {
+  let session = groupsViewSessions.get(store);
+  if (!session) {
+    session = {
+      query: signal(""),
+      sortMode: signal<GroupSortMode>("default"),
+      expandOverrides: signal<Record<string, boolean>>({}),
+    };
+    groupsViewSessions.set(store, session);
+  }
+  return session;
+}
+
+export function delayTone(delayMs: number): "ok" | "warn" | "error" | "muted" {
   if (delayMs <= 0) return "muted";
   if (delayMs < 200) return "ok";
   if (delayMs < 500) return "warn";
   return "error";
 }
 
+/** Normalizes sing-box `urlTestTime` (Unix seconds or Unix milliseconds) to Unix milliseconds. */
+export function normalizeTestTimeMs(raw: number): number {
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  return raw < 1_000_000_000_000 ? Math.trunc(raw * 1000) : Math.trunc(raw);
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+/** Formats a `urlTestTime` timestamp as local `HH:MM:SS` (or `MM-DD HH:MM` if not today). */
+export function formatTestTime(raw: number, nowMs = Date.now()): string {
+  const ms = normalizeTestTimeMs(raw);
+  if (ms <= 0) return "";
+  const dt = new Date(ms);
+  const now = new Date(nowMs);
+  const sameLocalDay =
+    dt.getFullYear() === now.getFullYear() &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate();
+  if (sameLocalDay) {
+    return `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}:${pad2(dt.getSeconds())}`;
+  }
+  return `${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+}
+
+/** Sorts group items: `"default"` keeps config order without copying; `"delay"` puts reachable nodes first ascending. */
+export function sortGroupItems(
+  items: readonly LiveGroupItem[],
+  mode: GroupSortMode,
+): LiveGroupItem[] {
+  if (mode === "default") {
+    return items as LiveGroupItem[];
+  }
+  return [...items].sort((a, b) => {
+    const aOk = a.urlTestDelay > 0;
+    const bOk = b.urlTestDelay > 0;
+    if (aOk && bOk) return a.urlTestDelay - b.urlTestDelay;
+    if (aOk) return -1;
+    if (bOk) return 1;
+    return 0;
+  });
+}
+
+export function latestGroupTestTimeMs(group: LiveGroup, fallbackTestedAtMs = 0): number {
+  let latest = normalizeTestTimeMs(fallbackTestedAtMs);
+  for (const item of group.items) {
+    const t = normalizeTestTimeMs(item.urlTestTime);
+    if (t > latest) latest = t;
+  }
+  return latest;
+}
+
+export function itemDelayBadge(
+  item: LiveGroupItem,
+  groupTested: boolean,
+  groupTesting: boolean,
+): { label: string; tone: StatusTone } {
+  if (item.urlTestDelay > 0) {
+    return { label: `${item.urlTestDelay}ms`, tone: delayTone(item.urlTestDelay) };
+  }
+  if (groupTesting) {
+    return { label: "...", tone: "muted" };
+  }
+  if (item.urlTestTime > 0 || groupTested) {
+    return { label: "Timeout", tone: "error" };
+  }
+  return { label: "—", tone: "muted" };
+}
 
 export function GroupsScreen(props: { store: AppStore }) {
   const store = props.store;
-  const query = signal("");
-  const expandOverrides = signal<Record<string, boolean>>({});
+  const session = getGroupsViewSession(store);
+  const { query, sortMode, expandOverrides } = session;
   const hasActiveQuery = computed(() => query().trim().length > 0);
 
   const filteredGroups = computed<LiveGroup[]>(() => {
@@ -54,6 +148,27 @@ export function GroupsScreen(props: { store: AppStore }) {
     return 3;
   });
 
+  const totalVisibleNodes = computed(() =>
+    filteredGroups().reduce((sum, g) => sum + g.items.length, 0),
+  );
+  const isTestingAny = computed(() => Object.keys(store.testingGroups()).length > 0);
+  const allExpanded = computed(() => {
+    const all = store.groups();
+    if (all.length === 0) return false;
+    const overrides = expandOverrides();
+    return all.every((g) => (g.tag in overrides ? overrides[g.tag] : true));
+  });
+
+  const toggleAllExpanded = () => {
+    const next = !allExpanded();
+    const updated: Record<string, boolean> = { ...expandOverrides() };
+    for (const g of store.groups()) {
+      updated[g.tag] = next;
+      void store.setGroupExpand(g.tag, next);
+    }
+    expandOverrides.set(updated);
+  };
+
   return (
     <View
       class={isTerminal() ? "flex-col gap-2" : "flex-col gap-4"}
@@ -61,7 +176,35 @@ export function GroupsScreen(props: { store: AppStore }) {
     >
       <SectionCard
         title="Outbound Groups"
-        subtitle={`${filteredGroups().length} of ${store.groups().length} groups`}
+        subtitle={
+          store.groups().length > 0
+            ? `${filteredGroups().length} of ${store.groups().length} groups · ${totalVisibleNodes()} nodes`
+            : "0 of 0 groups"
+        }
+        actions={
+          <If when={store.groups().length > 0}>
+            <View
+              class="flex-row flex-wrap items-center gap-1.5"
+              style={{ minWidth: 0, maxWidth: "100%", flexShrink: 1 }}
+            >
+              <ActionButton
+                label={allExpanded() ? "Collapse All" : "Expand All"}
+                variant="ghost"
+                onPress={toggleAllExpanded}
+                testId="groups-toggle-expand-all"
+              />
+              <ActionButton
+                label={isTestingAny() ? "Testing..." : "URLTest All"}
+                variant="primary"
+                disabled={isTestingAny()}
+                onPress={() => {
+                  void store.urlTestAll();
+                }}
+                testId="groups-urltest-all"
+              />
+            </View>
+          </If>
+        }
       >
         <View style={{ minWidth: 0 }}>
           <FieldInput
@@ -72,6 +215,31 @@ export function GroupsScreen(props: { store: AppStore }) {
             testId="groups-search"
           />
         </View>
+        <If when={store.groups().length > 0}>
+          <View
+            class="flex-row flex-wrap items-center gap-1.5"
+            style={{ minWidth: 0, maxWidth: "100%" }}
+          >
+            <Text
+              class="text-xs text-muted-foreground"
+              style={{ flexShrink: 1, minWidth: 0 }}
+            >
+              Sort:
+            </Text>
+            <ChipButton
+              label="Default"
+              active={sortMode() === "default"}
+              onPress={() => sortMode.set("default")}
+              testId="groups-sort-default"
+            />
+            <ChipButton
+              label="Delay ↑"
+              active={sortMode() === "delay"}
+              onPress={() => sortMode.set("delay")}
+              testId="groups-sort-delay"
+            />
+          </View>
+        </If>
       </SectionCard>
 
       <If
@@ -92,7 +260,37 @@ export function GroupsScreen(props: { store: AppStore }) {
                     if (hasActiveQuery()) return true;
                     const overrides = expandOverrides();
                     const tag = group().tag;
-                    return tag in overrides ? overrides[tag] : group().isExpand;
+                    // Default expanded so nodes and latencies are immediately visible.
+                    return tag in overrides ? overrides[tag] : true;
+                  });
+                  const isTestingGroup = computed(
+                    () => Boolean(store.testingGroups()[group().tag]),
+                  );
+                  const latestTestMs = computed(() =>
+                    latestGroupTestTimeMs(group(), store.testedGroupsAt()[group().tag] ?? 0),
+                  );
+                  const groupTested = computed(() => latestTestMs() > 0);
+                  const lastTestedLabel = computed(() => formatTestTime(latestTestMs()));
+                  const reachableCount = computed(
+                    () => group().items.filter((item) => item.urlTestDelay > 0).length,
+                  );
+                  const displayItems = computed(() =>
+                    sortGroupItems(group().items, sortMode()),
+                  );
+                  const groupSubtitle = computed(() => {
+                    const parts: string[] = [
+                      group().type,
+                      `${group().items.length} members`,
+                    ];
+                    if (reachableCount() > 0 || groupTested()) {
+                      parts.push(`${reachableCount()}/${group().items.length} ok`);
+                    }
+                    parts.push(`selected: ${selectedParts().label || "—"}`);
+                    const testedStr = lastTestedLabel();
+                    if (testedStr) {
+                      parts.push(`tested ${testedStr}`);
+                    }
+                    return parts.join(" · ");
                   });
 
                   const toggleExpanded = () => {
@@ -105,7 +303,7 @@ export function GroupsScreen(props: { store: AppStore }) {
                   return (
                     <SectionCard
                       title={group().tag}
-                      subtitle={`${group().type} · ${group().items.length} members · selected: ${selectedParts().label || "—"}`}
+                      subtitle={groupSubtitle()}
                       actions={
                         <View
                           class="flex-row flex-wrap items-center gap-1.5"
@@ -132,8 +330,9 @@ export function GroupsScreen(props: { store: AppStore }) {
                             testId={`group-toggle-expand-${group().tag}`}
                           />
                           <ActionButton
-                            label="URLTest"
+                            label={isTestingGroup() ? "Testing..." : "URLTest"}
                             variant="secondary"
+                            disabled={isTestingGroup()}
                             onPress={() => {
                               void store.urlTest(group().tag);
                             }}
@@ -163,7 +362,9 @@ export function GroupsScreen(props: { store: AppStore }) {
                               class="text-xs text-muted-foreground"
                               style={{ flexShrink: 1, minWidth: 0 }}
                             >
-                              {`Active: ${selectedParts().label || "—"} · ${group().items.length} members collapsed`}
+                              {lastTestedLabel()
+                                ? `Active: ${selectedParts().label || "—"} · ${group().items.length} members collapsed · tested ${lastTestedLabel()}`
+                                : `Active: ${selectedParts().label || "—"} · ${group().items.length} members collapsed`}
                             </Text>
                             <If when={(selectedItem()?.urlTestDelay ?? 0) > 0}>
                               <StatusBadge
@@ -175,7 +376,7 @@ export function GroupsScreen(props: { store: AppStore }) {
                         }
                       >
                         <List
-                          each={group().items}
+                          each={displayItems()}
                           viewport="parent"
                           numColumns={groupColumns()}
                           estimatedItemSize={isTerminal() ? 30 : 68}
@@ -190,6 +391,12 @@ export function GroupsScreen(props: { store: AppStore }) {
                             const parts = computed(() => splitNamespacedTag(item().tag));
                             const isSelected = computed(
                               () => group().selected === item().tag,
+                            );
+                            const badge = computed(() =>
+                              itemDelayBadge(item(), groupTested(), isTestingGroup()),
+                            );
+                            const itemTestedLabel = computed(() =>
+                              formatTestTime(item().urlTestTime),
                             );
 
                             return (
@@ -264,12 +471,8 @@ export function GroupsScreen(props: { store: AppStore }) {
                                     </If>
                                   </View>
                                   <StatusBadge
-                                    label={
-                                      item().urlTestDelay > 0
-                                        ? `${item().urlTestDelay}ms`
-                                        : "—"
-                                    }
-                                    tone={delayTone(item().urlTestDelay)}
+                                    label={badge().label}
+                                    tone={badge().tone}
                                   />
                                 </View>
 
@@ -285,7 +488,9 @@ export function GroupsScreen(props: { store: AppStore }) {
                                     class="text-xs text-muted-foreground"
                                     style={{ flexShrink: 1, minWidth: 0 }}
                                   >
-                                    {item().type}
+                                    {itemTestedLabel()
+                                      ? `${item().type} · ${itemTestedLabel()}`
+                                      : item().type}
                                   </Text>
                                   <If when={isSelected()}>
                                     <StatusBadge label="Selected" tone="ok" />

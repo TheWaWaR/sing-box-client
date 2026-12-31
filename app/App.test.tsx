@@ -1,6 +1,14 @@
 // Headless GUI + TUI integration tests for sbx (`nsh test app` and `nsh test app --target tui`).
 
 import { expect, open, test, type App, type LayoutTreeNode } from "nsh/test";
+import {
+  formatTestTime,
+  itemDelayBadge,
+  latestGroupTestTimeMs,
+  normalizeTestTimeMs,
+  sortGroupItems,
+} from "./src/screens/GroupsScreen";
+import type { LiveGroup, LiveGroupItem } from "./src/types";
 
 test("renders shell and navigates across all 8 Runtime and Authoring screens", async () => {
   const app = await open("./App.tsx");
@@ -921,3 +929,59 @@ test(
   },
   90_000,
 );
+
+test("GroupsScreen helpers sort by delay, format timestamps, and distinguish timeout vs untested", () => {
+  const items: LiveGroupItem[] = [
+    { tag: "sub/untested-a", type: "anytls", urlTestTime: 0, urlTestDelay: 0 },
+    { tag: "sub/slow", type: "anytls", urlTestTime: 1_767_182_400, urlTestDelay: 620 },
+    { tag: "sub/fast", type: "vless", urlTestTime: 1_767_182_405_000, urlTestDelay: 85 },
+    { tag: "sub/untested-b", type: "anytls", urlTestTime: 0, urlTestDelay: 0 },
+    { tag: "sub/mid", type: "anytls", urlTestTime: 1_767_182_402, urlTestDelay: 250 },
+  ];
+
+  // Default mode preserves exact original order without reallocating.
+  expect(sortGroupItems(items, "default")).toBe(items);
+
+  // Delay mode puts reachable nodes first ascending, then unreachable/untested in original order.
+  const sorted = sortGroupItems(items, "delay");
+  expect(sorted.map((i) => i.tag)).toEqual([
+    "sub/fast",
+    "sub/mid",
+    "sub/slow",
+    "sub/untested-a",
+    "sub/untested-b",
+  ]);
+
+  // Timestamp normalization accepts both Unix seconds and Unix milliseconds.
+  expect(normalizeTestTimeMs(0)).toBe(0);
+  expect(normalizeTestTimeMs(1_767_182_400)).toBe(1_767_182_400_000);
+  expect(normalizeTestTimeMs(1_767_182_405_000)).toBe(1_767_182_405_000);
+
+  const sameDayNow = new Date(2026, 11, 31, 14, 30, 0).getTime();
+  const sameDaySample = new Date(2026, 11, 31, 9, 5, 7).getTime();
+  expect(formatTestTime(sameDaySample, sameDayNow)).toBe("09:05:07");
+  expect(formatTestTime(Math.floor(sameDaySample / 1000), sameDayNow)).toBe("09:05:07");
+
+  const priorDaySample = new Date(2026, 11, 30, 23, 45, 12).getTime();
+  expect(formatTestTime(priorDaySample, sameDayNow)).toBe("12-30 23:45");
+  expect(formatTestTime(0, sameDayNow)).toBe("");
+
+  const group: LiveGroup = {
+    tag: "PROXY",
+    type: "selector",
+    selectable: true,
+    selected: "sub/fast",
+    isExpand: false,
+    items,
+  };
+  expect(latestGroupTestTimeMs(group)).toBe(1_767_182_405_000);
+  expect(latestGroupTestTimeMs(group, 1_767_182_500_000)).toBe(1_767_182_500_000);
+
+  // Status badge differentiates untested, in-flight testing, timeout, and delay tiers.
+  expect(itemDelayBadge(items[0]!, false, false)).toEqual({ label: "—", tone: "muted" });
+  expect(itemDelayBadge(items[0]!, false, true)).toEqual({ label: "...", tone: "muted" });
+  expect(itemDelayBadge(items[0]!, true, false)).toEqual({ label: "Timeout", tone: "error" });
+  expect(itemDelayBadge(items[2]!, true, false)).toEqual({ label: "85ms", tone: "ok" });
+  expect(itemDelayBadge(items[4]!, true, false)).toEqual({ label: "250ms", tone: "warn" });
+  expect(itemDelayBadge(items[1]!, true, false)).toEqual({ label: "620ms", tone: "error" });
+});

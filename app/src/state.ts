@@ -96,6 +96,8 @@ export interface AppStore {
   readonly instanceVersion: Signal<string>;
   readonly liveMetrics: Signal<LiveStatusMetrics>;
   readonly groups: Signal<LiveGroup[]>;
+  readonly testingGroups: Signal<Record<string, boolean>>;
+  readonly testedGroupsAt: Signal<Record<string, number>>;
   readonly connections: Signal<LiveConnection[]>;
   readonly logs: Signal<LiveLogEntry[]>;
   readonly logsPaused: Signal<boolean>;
@@ -115,6 +117,7 @@ export interface AppStore {
   setClashMode(mode: string): Promise<void>;
   selectOutbound(groupTag: string, outboundTag: string): Promise<void>;
   urlTest(outboundTag: string): Promise<void>;
+  urlTestAll(): Promise<void>;
   setGroupExpand(groupTag: string, isExpand: boolean): Promise<void>;
   closeConnection(id: string): Promise<void>;
   closeAllConnections(): Promise<void>;
@@ -205,6 +208,8 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
   const instanceVersion = signal("");
   const liveMetrics = signal<LiveStatusMetrics>({ ...DEFAULT_METRICS });
   const groups = signal<LiveGroup[]>([]);
+  const testingGroups = signal<Record<string, boolean>>({});
+  const testedGroupsAt = signal<Record<string, number>>({});
   const connections = signal<LiveConnection[]>([]);
   const logs = signal<LiveLogEntry[]>([]);
   const logsPaused = signal(false);
@@ -216,6 +221,13 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
   const connMap = new Map<string, LiveConnection>();
   let busyDepth = 0;
   let targetSwitchGen = 0;
+  let groupTestSessionGen = 0;
+
+  function resetGroupTestState() {
+    groupTestSessionGen += 1;
+    testingGroups.set({});
+    testedGroupsAt.set({});
+  }
 
   function beginBusy() {
     busyDepth += 1;
@@ -371,6 +383,7 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
             connMap.clear();
             connections.set([]);
             groups.set([]);
+            resetGroupTestState();
             liveMetrics.set({ ...DEFAULT_METRICS });
             tailscaleEndpoints.set([]);
             vpnEndpoints.set([]);
@@ -776,6 +789,7 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
       connMap.clear();
       connections.set([]);
       groups.set([]);
+      resetGroupTestState();
       logs.set([]);
       liveMetrics.set({ ...DEFAULT_METRICS });
       targetStatus.set(status);
@@ -815,6 +829,7 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
         instanceState.set(parseJson<InstanceState>(res.stateJson, instanceState()));
       }
       if (res.ok) {
+        resetGroupTestState();
         const nextSettings: AppSettings = { ...settings(), active_profile_id: id };
         client.saveSettings(JSON.stringify(nextSettings));
         settings.set(nextSettings);
@@ -858,6 +873,7 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
         instanceState.set(parsedState);
       }
       if (res.ok) {
+        resetGroupTestState();
         const nextSettings: AppSettings = { ...settings(), active_profile_id: id };
         client.saveSettings(JSON.stringify(nextSettings));
         settings.set(nextSettings);
@@ -890,6 +906,7 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
       connMap.clear();
       connections.set([]);
       groups.set([]);
+      resetGroupTestState();
       liveMetrics.set({ ...DEFAULT_METRICS });
       instanceVersion.set("");
       tailscaleEndpoints.set([]);
@@ -981,6 +998,8 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
     instanceVersion,
     liveMetrics,
     groups,
+    testingGroups,
+    testedGroupsAt,
     connections,
     logs,
     logsPaused,
@@ -1015,11 +1034,75 @@ export function createAppStore(configDir?: string | null, stateDir?: string | nu
       }
     },
     async urlTest(outboundTag: string) {
+      if (testingGroups()[outboundTag]) return;
+      const runGen = groupTestSessionGen;
+      testingGroups.set({ ...testingGroups(), [outboundTag]: true });
       try {
         await client.urlTest(outboundTag);
-        showNotice(`Triggered latency test for ${outboundTag}`);
+        if (runGen === groupTestSessionGen) {
+          testedGroupsAt.set({ ...testedGroupsAt(), [outboundTag]: Date.now() });
+          showNotice(`Completed latency test for ${outboundTag}`);
+        }
       } catch (e) {
-        showError(String(e));
+        if (runGen === groupTestSessionGen) {
+          showError(String(e));
+        }
+      } finally {
+        if (runGen === groupTestSessionGen) {
+          const next = { ...testingGroups() };
+          delete next[outboundTag];
+          testingGroups.set(next);
+        }
+      }
+    },
+    async urlTestAll() {
+      const tags = Array.from(
+        new Set(
+          groups()
+            .map((g) => g.tag)
+            .filter((tag) => tag.length > 0 && !testingGroups()[tag]),
+        ),
+      );
+      if (tags.length === 0) return;
+
+      const runGen = groupTestSessionGen;
+      const marked: Record<string, boolean> = { ...testingGroups() };
+      for (const tag of tags) {
+        marked[tag] = true;
+      }
+      testingGroups.set(marked);
+
+      const results = await Promise.allSettled(
+        tags.map(async (tag) => {
+          try {
+            await client.urlTest(tag);
+            if (runGen === groupTestSessionGen) {
+              testedGroupsAt.set({ ...testedGroupsAt(), [tag]: Date.now() });
+            }
+          } finally {
+            if (runGen === groupTestSessionGen) {
+              const next = { ...testingGroups() };
+              delete next[tag];
+              testingGroups.set(next);
+            }
+          }
+        }),
+      );
+
+      if (runGen !== groupTestSessionGen) return;
+
+      const failures = results.filter(
+        (r): r is PromiseRejectedResult => r.status === "rejected",
+      );
+      const succeeded = tags.length - failures.length;
+      if (failures.length === 0) {
+        showNotice(`Completed latency test for ${succeeded} group(s)`);
+      } else if (succeeded > 0) {
+        showError(
+          `Tested ${succeeded}/${tags.length} group(s); ${failures.length} failed (${String(failures[0]?.reason)})`,
+        );
+      } else {
+        showError(String(failures[0]?.reason ?? "Latency test failed"));
       }
     },
     async setGroupExpand(groupTag: string, isExpand: boolean) {
